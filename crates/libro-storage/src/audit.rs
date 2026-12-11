@@ -15,22 +15,43 @@ pub struct AuditReport {
 /// Full cryptographic & statutory integrity audit of a book.
 pub(crate) fn audit_book(repo: &LibroRepo, book_id: &str) -> Result<AuditReport, StorageError> {
     let mut errors = Vec::new();
-    let journal = repo.list_journal(book_id, None)?;
-
+    if !repo.config.books.contains_key(book_id) {
+        return Err(StorageError::UnknownBook(book_id.into()));
+    }
+    let mut indexed: std::collections::BTreeMap<_, _> = repo
+        .list_journal(book_id, None)?
+        .into_iter()
+        .map(|(seal, entry)| (seal.chain_hash.clone(), (seal, entry)))
+        .collect();
+    let mut successors = std::collections::BTreeMap::new();
+    for (_, (_, entry, seal)) in crate::objects::read_records(&repo.root)? {
+        if seal.book_id != book_id {
+            continue;
+        }
+        if successors
+            .insert(seal.prev_chain_hash.clone(), (seal, entry))
+            .is_some()
+        {
+            errors.push("Conflicting successors in book history.".into());
+        }
+    }
     let mut expected_prev = GENESIS_HASH.to_string();
-    let mut last_year: Option<u16> = None;
-    let mut expected_seq = 1u64;
-
-    for (seal, entry) in &journal {
-        let computed_entry_hash = entry.canonical_hash()?;
-        if computed_entry_hash != seal.entry_hash {
+    let mut sequences = std::collections::BTreeMap::new();
+    let mut total_entries = 0;
+    let mut tip = None;
+    while let Some((seal, entry)) = successors.remove(&expected_prev) {
+        total_entries += 1;
+        tip = Some((seal.fiscal_year, seal.seq_no));
+        if !indexed
+            .remove(&seal.chain_hash)
+            .is_some_and(|(s, e)| s == seal && e == entry)
+        {
             errors.push(format!(
-                "Entry #{}: tampered entry_hash (expected {}, found {})",
-                seal.seq_no, computed_entry_hash, seal.entry_hash
+                "Entry #{} differs from the local index.",
+                seal.seq_no
             ));
         }
-
-        let kdiags = validate_kernel_entry(entry, &repo.config.functional_currency.code, None);
+        let kdiags = validate_kernel_entry(&entry, &repo.config.functional_currency.code, None);
         for d in kdiags {
             errors.push(format!(
                 "Entry #{}: {} ({})",
@@ -38,24 +59,18 @@ pub(crate) fn audit_book(repo: &LibroRepo, book_id: &str) -> Result<AuditReport,
             ));
         }
 
-        if last_year != Some(seal.fiscal_year) {
-            expected_seq = 1;
-            last_year = Some(seal.fiscal_year);
-        }
-        if seal.seq_no != expected_seq {
+        let last = sequences.entry(seal.fiscal_year).or_insert(0_u64);
+        let expected_seq = last
+            .checked_add(1)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        if seal.seq_no != expected_seq || entry.fiscal_year()? != seal.fiscal_year {
             errors.push(format!(
-                "Sequence gap in fiscal year {}: expected #{}, found #{}",
-                seal.fiscal_year, expected_seq, seal.seq_no
-            ));
-        }
-        expected_seq += 1;
-
-        if seal.prev_chain_hash != expected_prev {
-            errors.push(format!(
-                "Entry #{}: broken hash chain (prev_chain_hash mismatch)",
+                "Invalid sequence or fiscal year at entry #{}.",
                 seal.seq_no
             ));
         }
+        *last = seal.seq_no;
+
         let recomputed_chain = SealRecord::compute_chain_hash(
             &seal.book_id,
             seal.fiscal_year,
@@ -93,16 +108,21 @@ pub(crate) fn audit_book(repo: &LibroRepo, book_id: &str) -> Result<AuditReport,
         expected_prev.clone_from(&seal.chain_hash);
     }
 
-    if let Some(head) = repo.read_head(book_id)?
-        && head.chain_hash != expected_prev
+    if !successors.is_empty() || !indexed.is_empty() {
+        errors
+            .push("Stored objects and indexed book history do not form one complete chain.".into());
+    }
+    let head = repo.read_head(book_id)?;
+    if head.as_ref().map(|h| (h.fiscal_year, h.seq_no)) != tip
+        || head.is_some_and(|h| h.chain_hash != expected_prev || h.book_id != book_id)
     {
-        errors.push("Book HEAD pointer does not match the latest sealed entry.".into());
+        errors.push("Book HEAD pointer does not match the latest stored entry.".into());
     }
 
     Ok(AuditReport {
         book_id: book_id.to_string(),
         valid: errors.is_empty(),
-        total_entries: journal.len() as u64,
+        total_entries,
         head_chain_hash: expected_prev,
         errors,
     })

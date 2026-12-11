@@ -1,17 +1,9 @@
 use anyhow::Result;
-use chrono::NaiveDate;
-use libro_core::{
-    BookScope, Currency, EconomicEvent, EvidenceRef, FixedRate, JournalEntry, Money, PostingLine,
-    Side,
-};
-use libro_rules::JurisdictionPack;
-use libro_storage::LibroRepo;
+use libro::{EntryPayload, LibroRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use uuid::Uuid;
 
 #[derive(Deserialize)]
 struct JsonRpcReq {
@@ -130,6 +122,8 @@ fn handle_method(workspace: &Path, method: &str, params: &Value) -> Result<Value
                                         "side": { "type": "string", "enum": ["debit", "credit"] },
                                         "amount": { "type": "string", "description": "Exact decimal string (e.g. '100.50')" },
                                         "amount_minor": { "type": "integer", "description": "Amount in minor units (cents), alternative to 'amount'" },
+                                        "currency":{"type":"string"}, "dimensions":{"type":"object","additionalProperties":{"type":"string"}},
+                                        "fx_rate":{"oneOf":[{"type":"string"},{"type":"object","required":["numerator","denominator"]}]}, "functional_amount":{"type":"string"},
                                         "tax_code": { "type": "string" }
                                     }
                                 }
@@ -169,11 +163,18 @@ fn handle_method(workspace: &Path, method: &str, params: &Value) -> Result<Value
                     }
                 },
                 {
+                    "name":"reverse_entry", "description":"Reverse one numbered posting in a book and fiscal year.",
+                    "inputSchema":{"type":"object","required":["fiscal_year","seq_no"],"properties":{
+                        "book":{"type":"string"},"fiscal_year":{"type":"integer"},"seq_no":{"type":"integer"},"reason":{"type":"string"}
+                    }}
+                },
+                {
                     "name": "approve_entries",
                     "description": "Approve and cryptographically seal all valid pending drafts into the official General Ledger.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "book":{"type":"string"}, "batch_id":{"type":"string"},
                             "draft_id": { "type": "string", "description": "Optional draft ID prefix; omit to approve all valid drafts" }
                         }
                     }
@@ -205,18 +206,14 @@ fn handle_method(workspace: &Path, method: &str, params: &Value) -> Result<Value
 
 fn dispatch_tool(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
     let repo = LibroRepo::open(workspace)?;
+
     match name {
         "search_accounts" => {
             let book_id = args
                 .get("book")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&repo.config.default_book);
-            let book_cfg = repo
-                .config
-                .books
-                .get(book_id)
-                .ok_or_else(|| anyhow::anyhow!("unknown book '{book_id}'"))?;
-            let pack = JurisdictionPack::load(&book_cfg.pack_id)?;
+                .unwrap_or(&repo.config().default_book);
+            let pack = repo.pack(book_id)?;
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let matches: Vec<_> = pack.search_accounts(query);
             Ok(json!({
@@ -226,369 +223,65 @@ fn dispatch_tool(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "propose_entry" => {
-            let date_str = args
-                .get("date")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing 'date'"))?;
-            let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
-            let description = args
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let book_scope = match args.get("book").and_then(|v| v.as_str()) {
-                Some(b) if !b.is_empty() => BookScope::Specific(b.to_string()),
-                _ => BookScope::Common,
-            };
-            let counterparty_id = args
-                .get("counterparty_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let mut evidence = Vec::new();
-            if let Some(h) = args.get("evidence_hash").and_then(|v| v.as_str()) {
-                evidence.push(EvidenceRef {
-                    hash: h.to_string(),
-                    uri: None,
-                    kind: Some("document".into()),
-                });
-            }
-
-            let raw_lines = args
-                .get("lines")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| anyhow::anyhow!("missing 'lines' array"))?;
-            let mut lines = Vec::new();
-            for l in raw_lines {
-                let acct = l
-                    .get("account")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("line missing 'account'"))?;
-                let side = match l.get("side").and_then(|v| v.as_str()) {
-                    Some("debit") => Side::Debit,
-                    Some("credit") => Side::Credit,
-                    _ => anyhow::bail!("line 'side' must be 'debit' or 'credit'"),
-                };
-                let money = match (
-                    l.get("amount").and_then(Value::as_str),
-                    l.get("amount_minor").and_then(Value::as_i64),
-                ) {
-                    (Some(dec), None) => {
-                        Money::from_decimal(dec, &repo.config.functional_currency)?
-                    }
-                    (None, Some(minor)) => {
-                        Money::from_minor(i128::from(minor), &repo.config.functional_currency)
-                    }
-                    (Some(_), Some(_)) => {
-                        anyhow::bail!("line cannot set both 'amount' and 'amount_minor'")
-                    }
-                    (None, None) => {
-                        anyhow::bail!("line must specify either 'amount' or 'amount_minor'")
-                    }
-                };
-                lines.push(PostingLine {
-                    account_id: acct.to_string(),
-                    side,
-                    original_amount: money.clone(),
-                    functional_amount: money,
-                    fx_rate: None,
-                    dimensions: BTreeMap::new(),
-                    tax_code: l
-                        .get("tax_code")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                });
-            }
-
-            let event = EconomicEvent {
-                event_id: Uuid::now_v7(),
-                occurred_at: date,
-                description: description.clone(),
-                evidence,
-                counterparty_id,
-                metadata: BTreeMap::new(),
-            };
-            let entry = JournalEntry {
-                event_id: event.event_id,
-                book_scope,
-                posting_date: date,
-                fiscal_period: date.format("%Y-%m").to_string(),
-                description,
-                reverses: None,
-                lines,
-            };
-
-            let batch = repo.save_draft("mcp-agent", event, entry)?;
-            let item = &batch.entries[0];
-            let mut reports = Vec::new();
-            for (book_id, cfg) in &repo.config.books {
-                if item.entry.book_scope.applies_to(book_id) {
-                    let pack = JurisdictionPack::load(&cfg.pack_id)?;
-                    let rep = pack.validate_entry(
-                        &repo,
-                        book_id,
-                        &item.event,
-                        &item.entry,
-                        Some(&format!("draft:{}", item.entry_id)),
-                    )?;
-                    reports.push(rep);
-                }
-            }
-            Ok(json!({
-                "batch_id": batch.batch_id,
-                "draft_id": batch.batch_id,
-                "valid": reports.iter().all(|r| r.valid),
-                "validations": reports
-            }))
+            let input = serde_json::from_value(args.clone())?;
+            let report = libro::propose(&repo, "mcp-agent", EntryPayload::Single(input), None)?;
+            Ok(
+                json!({"batch_id":report.batch_id,"draft_id":report.batch_id,"valid":report.valid,"validations":report.entries[0].validations}),
+            )
         }
         "propose_batch" => {
-            let label = args
-                .get("label")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let raw_entries = args
-                .get("entries")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| anyhow::anyhow!("missing 'entries' array"))?;
-            let mut pairs = Vec::with_capacity(raw_entries.len());
-            for item_val in raw_entries {
-                pairs.push(parse_mcp_entry(item_val, &repo.config.functional_currency)?);
+            #[derive(Deserialize)]
+            struct Batch {
+                label: Option<String>,
+                entries: Vec<libro::EntryInput>,
             }
-            let batch = repo.save_draft_batch("mcp-agent", label, pairs)?;
-            let mut packs = Vec::new();
-            for (book_id, cfg) in &repo.config.books {
-                packs.push((book_id.clone(), JurisdictionPack::load(&cfg.pack_id)?));
-            }
-            let mut all_valid = true;
-            let mut entry_results = Vec::with_capacity(batch.entries.len());
-            for item in &batch.entries {
-                let mut reports = Vec::new();
-                for (book_id, pack) in &packs {
-                    if item.entry.book_scope.applies_to(book_id) {
-                        let rep = pack.validate_entry(
-                            &repo,
-                            book_id,
-                            &item.event,
-                            &item.entry,
-                            Some(&format!("draft:{}", item.entry_id)),
-                        )?;
-                        if !rep.valid {
-                            all_valid = false;
-                        }
-                        reports.push(rep);
-                    }
-                }
-                entry_results.push(json!({
-                    "entry_id": item.entry_id,
-                    "description": item.entry.description,
-                    "valid": reports.iter().all(|r| r.valid),
-                    "validations": reports
-                }));
-            }
-            Ok(json!({
-                "batch_id": batch.batch_id,
-                "label": batch.label,
-                "count": batch.entries.len(),
-                "valid": all_valid,
-                "entries": entry_results
-            }))
+            let batch: Batch = serde_json::from_value(args.clone())?;
+            Ok(serde_json::to_value(libro::propose(
+                &repo,
+                "mcp-agent",
+                EntryPayload::Array(batch.entries),
+                batch.label,
+            )?)?)
         }
-        "check_pending" => {
-            let batches = repo.list_drafts()?;
-            let mut packs = Vec::new();
-            for (book_id, cfg) in &repo.config.books {
-                packs.push((book_id.clone(), JurisdictionPack::load(&cfg.pack_id)?));
+        "check_pending" => Ok(json!({"pending":libro::check(&repo)?})),
+        "reverse_entry" => {
+            #[derive(Deserialize)]
+            struct Reverse {
+                book: Option<String>,
+                fiscal_year: u16,
+                seq_no: u64,
+                reason: Option<String>,
             }
-            let mut results = Vec::new();
-            for b in batches {
-                let mut entry_results = Vec::new();
-                for item in &b.entries {
-                    let mut reports = Vec::new();
-                    for (book_id, pack) in &packs {
-                        if item.entry.book_scope.applies_to(book_id) {
-                            reports.push(pack.validate_entry(
-                                &repo,
-                                book_id,
-                                &item.event,
-                                &item.entry,
-                                Some(&format!("draft:{}", item.entry_id)),
-                            )?);
-                        }
-                    }
-                    entry_results.push(json!({
-                        "entry_id": item.entry_id,
-                        "description": item.entry.description,
-                        "valid": reports.iter().all(|r| r.valid),
-                        "validations": reports
-                    }));
-                }
-                results.push(json!({
-                    "batch_id": b.batch_id,
-                    "label": b.label,
-                    "count": b.entries.len(),
-                    "entries": entry_results
-                }));
-            }
-            Ok(json!({ "pending": results }))
+            let request: Reverse = serde_json::from_value(args.clone())?;
+            Ok(
+                json!({"reversed":libro::reverse(&repo,request.book.as_deref(),request.fiscal_year,request.seq_no,None,request.reason)?}),
+            )
         }
         "get_balance" => {
             let book_id = args
                 .get("book")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&repo.config.default_book);
+                .unwrap_or(&repo.config().default_book);
             let period = args.get("period").and_then(|v| v.as_str());
             let rows = repo.trial_balance(book_id, period)?;
             Ok(json!({
                 "book": book_id,
-                "currency": repo.config.functional_currency,
+                "currency": repo.config().functional_currency,
                 "rows": rows
             }))
         }
         "approve_entries" => {
-            let batches = match args
-                .get("batch_id")
-                .or_else(|| args.get("draft_id"))
-                .and_then(|v| v.as_str())
-            {
-                Some(prefix) => vec![repo.get_draft(prefix)?],
-                None => repo.list_drafts()?,
-            };
-            let mut packs = Vec::new();
-            for (book_id, cfg) in &repo.config.books {
-                packs.push((book_id.clone(), JurisdictionPack::load(&cfg.pack_id)?));
+            #[derive(Deserialize)]
+            struct Approval {
+                #[serde(alias = "draft_id")]
+                batch_id: Option<String>,
+                book: Option<String>,
             }
-            for b in &batches {
-                for item in &b.entries {
-                    for (book_id, pack) in &packs {
-                        if item.entry.book_scope.applies_to(book_id) {
-                            let rep = pack.validate_entry(
-                                &repo,
-                                book_id,
-                                &item.event,
-                                &item.entry,
-                                Some(&format!("draft:{}", item.entry_id)),
-                            )?;
-                            if !rep.valid {
-                                anyhow::bail!(
-                                    "batch {} entry '{}' failed validation for book {}: {:?}",
-                                    b.batch_id,
-                                    item.entry.description,
-                                    book_id,
-                                    rep.diagnostics
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            let sealed_all = repo.seal_drafts(&batches, None)?;
-            Ok(json!({ "approved": sealed_all }))
+            let request: Approval = serde_json::from_value(args.clone())?;
+            Ok(
+                json!({"approved":libro::approve(&repo,request.batch_id.as_deref(),request.book.as_deref())?}),
+            )
         }
         other => anyhow::bail!("unknown MCP tool '{other}'"),
     }
-}
-
-fn parse_mcp_entry(
-    args: &Value,
-    functional_currency: &Currency,
-) -> Result<(EconomicEvent, JournalEntry)> {
-    let date_str = args
-        .get("date")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing 'date'"))?;
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
-    let description = args
-        .get("description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let book_scope = match args.get("book").and_then(|v| v.as_str()) {
-        Some(b) if !b.is_empty() => BookScope::Specific(b.to_string()),
-        _ => BookScope::Common,
-    };
-    let counterparty_id = args
-        .get("counterparty_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let mut evidence = Vec::new();
-    if let Some(h) = args.get("evidence_hash").and_then(|v| v.as_str()) {
-        evidence.push(EvidenceRef {
-            hash: h.to_string(),
-            uri: None,
-            kind: Some("document".into()),
-        });
-    }
-    let raw_lines = args
-        .get("lines")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("missing 'lines' array"))?;
-    let mut lines = Vec::with_capacity(raw_lines.len());
-    for l in raw_lines {
-        let acct = l
-            .get("account")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("line missing 'account'"))?;
-        let side = match l.get("side").and_then(|v| v.as_str()) {
-            Some("debit") => Side::Debit,
-            Some("credit") => Side::Credit,
-            _ => anyhow::bail!("line 'side' must be 'debit' or 'credit'"),
-        };
-        let line_currency = match l.get("currency").and_then(Value::as_str) {
-            Some(c) => Currency::resolve(c)?,
-            None => functional_currency.clone(),
-        };
-        let orig = match (
-            l.get("amount").and_then(Value::as_str),
-            l.get("amount_minor").and_then(Value::as_i64),
-        ) {
-            (Some(dec), None) => Money::from_decimal(dec, &line_currency)?,
-            (None, Some(minor)) => Money::from_minor(i128::from(minor), &line_currency),
-            (Some(_), Some(_)) => {
-                anyhow::bail!("line cannot set both 'amount' and 'amount_minor'")
-            }
-            (None, None) => {
-                anyhow::bail!("line must specify either 'amount' or 'amount_minor'")
-            }
-        };
-        let fx_rate = match l.get("fx_rate").and_then(Value::as_str) {
-            Some(r) => Some(FixedRate::parse_decimal(r, None)?),
-            None => None,
-        };
-        let func = if line_currency.code == functional_currency.code {
-            Money::from_minor(orig.minor_units, functional_currency)
-        } else if let Some(rate) = &fx_rate {
-            orig.convert_to(functional_currency, rate)?
-        } else {
-            Money::from_minor(orig.minor_units, functional_currency)
-        };
-        lines.push(PostingLine {
-            account_id: acct.to_string(),
-            side,
-            original_amount: orig,
-            functional_amount: func,
-            fx_rate,
-            dimensions: BTreeMap::new(),
-            tax_code: l
-                .get("tax_code")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-        });
-    }
-    let event = EconomicEvent {
-        event_id: Uuid::now_v7(),
-        occurred_at: date,
-        description: description.clone(),
-        evidence,
-        counterparty_id,
-        metadata: BTreeMap::new(),
-    };
-    let entry = JournalEntry {
-        event_id: event.event_id,
-        book_scope,
-        posting_date: date,
-        fiscal_period: date.format("%Y-%m").to_string(),
-        description,
-        reverses: None,
-        lines,
-    };
-    Ok((event, entry))
 }

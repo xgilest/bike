@@ -1,6 +1,28 @@
+mod batch;
+pub use batch::BatchValidation;
 use cel_interpreter::{Context, Program, Value};
 use libro_core::{Diagnostic, EconomicEvent, JournalEntry, Severity, Side, validate_kernel_entry};
-use libro_storage::LibroRepo;
+/// Read-only accounting facts used by pack validation, including during an approval transaction.
+pub trait LedgerFacts {
+    /// Verify that the source event and lines match a previously sealed posting in this book.
+    fn exact_reversal(
+        &self,
+        book: &str,
+        hash: &str,
+        event: &EconomicEvent,
+        entry: &JournalEntry,
+    ) -> Result<bool, RuleError>;
+    fn currency_code(&self) -> &str;
+    fn period_closed(&self, book: &str, period: &str) -> bool;
+    fn evidence_posted(&self, book: &str, hash: &str) -> Result<bool, RuleError>;
+    fn balance_through(
+        &self,
+        book: &str,
+        prefix: &str,
+        period: &str,
+    ) -> Result<(i128, i128), RuleError>;
+}
+
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -24,7 +46,9 @@ pub enum RuleError {
     #[error("WASM plugin error: {0}")]
     Wasm(String),
     #[error("storage error: {0}")]
-    Storage(#[from] libro_storage::StorageError),
+    Facts(String),
+    #[error("arithmetic overflow in rule evaluation")]
+    ArithmeticOverflow,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -171,15 +195,33 @@ impl JurisdictionPack {
     /// Validate an event + journal entry against Kernel + COA + Compiled CEL Rules + WASM Plugins.
     pub fn validate_entry(
         &self,
-        repo: &LibroRepo,
+        repo: &impl LedgerFacts,
         book_id: &str,
         event: &EconomicEvent,
         entry: &JournalEntry,
         entry_ref: Option<&str>,
     ) -> Result<ValidationReport, RuleError> {
+        self.validate_projected(
+            repo,
+            book_id,
+            event,
+            entry,
+            entry_ref,
+            &batch::Projection::default(),
+        )
+    }
+
+    fn validate_projected(
+        &self,
+        repo: &impl LedgerFacts,
+        book_id: &str,
+        event: &EconomicEvent,
+        entry: &JournalEntry,
+        entry_ref: Option<&str>,
+        projection: &batch::Projection,
+    ) -> Result<ValidationReport, RuleError> {
         let started = Instant::now();
-        let mut diagnostics =
-            validate_kernel_entry(entry, &repo.config.functional_currency.code, entry_ref);
+        let mut diagnostics = validate_kernel_entry(entry, repo.currency_code(), entry_ref);
 
         // 1. Validate Chart of Accounts prefixes
         for (idx, line) in entry.lines.iter().enumerate() {
@@ -203,15 +245,11 @@ impl JurisdictionPack {
         }
 
         // Precompute fast facts for CEL evaluation
-        let is_period_closed = repo
-            .config
-            .books
-            .get(book_id)
-            .is_some_and(|b| b.closed_periods.contains(&entry.fiscal_period));
+        let is_period_closed = repo.period_closed(book_id, &entry.fiscal_period);
 
         let mut has_dup_evidence = false;
         for ev in &event.evidence {
-            if repo.has_evidence(book_id, &ev.hash)?.is_some() {
+            if projection.evidence.contains(&ev.hash) || repo.evidence_posted(book_id, &ev.hash)? {
                 has_dup_evidence = true;
                 break;
             }
@@ -252,15 +290,17 @@ impl JurisdictionPack {
                     projected_cache.entry(pref)
                 {
                     let pref_key = slot.key();
-                    let (d, c) =
-                        repo.account_prefix_balance(book_id, pref_key, Some(&entry.fiscal_period))?;
-                    let mut net = d - c;
+                    let (d, c) = repo.balance_through(book_id, pref_key, &entry.fiscal_period)?;
+                    let mut net = (d - c)
+                        .checked_add(projection.net(pref_key, &entry.fiscal_period)?)
+                        .ok_or(RuleError::ArithmeticOverflow)?;
                     for (acc, side, amt) in line_amounts.iter() {
                         if acc.starts_with(pref_key.as_str()) {
-                            match side {
-                                Side::Debit => net += *amt,
-                                Side::Credit => net -= *amt,
+                            net = match side {
+                                Side::Debit => net.checked_add(*amt),
+                                Side::Credit => net.checked_sub(*amt),
                             }
+                            .ok_or(RuleError::ArithmeticOverflow)?;
                         }
                     }
                     slot.insert(net as i64);
@@ -392,6 +432,40 @@ impl JurisdictionPack {
             }
         }
 
+        let mut reject = |id: &str, message: &str| {
+            diagnostics.push(Diagnostic {
+                rule_id: id.into(),
+                severity: Severity::Error,
+                entry_ref: entry_ref.map(str::to_owned),
+                line_index: None,
+                account: None,
+                message: message.into(),
+                hint: None,
+            });
+        };
+        if event.event_id != entry.event_id {
+            reject(
+                "EVENT-001",
+                "Entry and economic event must have the same event ID.",
+            );
+        }
+        if is_period_closed {
+            reject("PERIOD-001", "The posting period is closed.");
+        }
+        if entry.fiscal_period != entry.posting_date.format("%Y-%m").to_string() {
+            reject(
+                "PERIOD-002",
+                "The posting date must fall within the specified fiscal period.",
+            );
+        }
+        if let Some(hash) = &entry.reverses
+            && !repo.exact_reversal(book_id, hash, event, entry)?
+        {
+            reject(
+                "REVERSAL-001",
+                "A reversal must exactly reverse a sealed entry and its event in this book.",
+            );
+        }
         let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
         Ok(ValidationReport {
             valid: !has_errors,

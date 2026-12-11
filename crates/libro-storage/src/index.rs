@@ -42,17 +42,98 @@ pub(crate) fn open_or_create_redb(path: &Path) -> Result<Database, StorageError>
     Ok(db)
 }
 
-pub(crate) fn index_sealed_batch(
+pub(crate) fn posted_books(
+    db: &Database,
+    hashes: &std::collections::BTreeSet<&str>,
+) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let entries = txn
+        .open_table(ENTRY_BY_HASH)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let mut posted = BTreeMap::new();
+    for hash in hashes {
+        if entries
+            .get(*hash)
+            .map_err(|e| StorageError::Redb(e.to_string()))?
+            .is_some()
+        {
+            posted.insert((*hash).to_owned(), std::collections::BTreeSet::new());
+        }
+    }
+    if !posted.is_empty() {
+        let seals = txn
+            .open_table(SEAL_BY_SEQ)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        for row in seals
+            .iter()
+            .map_err(|e| StorageError::Redb(e.to_string()))?
+        {
+            let (_, bytes) = row.map_err(|e| StorageError::Redb(e.to_string()))?;
+            let seal: SealRecord = from_cbor(bytes.value())?;
+            if let Some(books) = posted.get_mut(&seal.entry_hash) {
+                books.insert(seal.book_id);
+            }
+        }
+    }
+    Ok(posted)
+}
+
+pub(crate) fn last_sequence(db: &Database, book: &str, year: u16) -> Result<u64, StorageError> {
+    let err = |e: redb::StorageError| StorageError::Redb(e.to_string());
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let table = txn
+        .open_table(SEAL_BY_SEQ)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let prefix = format!("{book}|{year:04}|");
+    let end = format!("{prefix}~");
+    let last = table
+        .range(prefix.as_str()..end.as_str())
+        .map_err(err)?
+        .next_back()
+        .transpose()
+        .map_err(err)?;
+    last.map_or(Ok(0), |(_, value)| {
+        Ok(from_cbor::<SealRecord>(value.value())?.seq_no)
+    })
+}
+
+/// Prepare and check the whole index update before publishing the official book tip.
+pub(crate) fn prepare_sealed_batch(
     db: &Database,
     rows: &[(&EconomicEvent, &JournalEntry, &SealRecord)],
-) -> Result<(), StorageError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-
+) -> Result<redb::WriteTransaction, StorageError> {
     let txn = db
         .begin_write()
         .map_err(|e| StorageError::Redb(e.to_string()))?;
+    write_rows(&txn, rows)?;
+    Ok(txn)
+}
+
+pub(crate) fn replace_index(
+    db: &Database,
+    rows: &[(&EconomicEvent, &JournalEntry, &SealRecord)],
+) -> Result<(), StorageError> {
+    let txn = db
+        .begin_write()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    for table in [EVENT_BY_ID, ENTRY_BY_HASH, SEAL_BY_SEQ, ACCOUNT_BALANCES] {
+        txn.delete_table(table)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+    }
+    txn.delete_table(EVIDENCE_INDEX)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    write_rows(&txn, rows)?;
+    txn.commit().map_err(|e| StorageError::Redb(e.to_string()))
+}
+
+fn write_rows(
+    txn: &redb::WriteTransaction,
+    rows: &[(&EconomicEvent, &JournalEntry, &SealRecord)],
+) -> Result<(), StorageError> {
     {
         let mut ev_tbl = txn
             .open_table(EVENT_BY_ID)
@@ -89,9 +170,15 @@ pub(crate) fn index_sealed_batch(
                 seal.book_id, seal.fiscal_year, seal.seq_no
             );
             let seal_bytes = to_canonical_cbor(seal)?;
-            seal_tbl
+            if seal_tbl
                 .insert(seq_key.as_str(), seal_bytes.as_slice())
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
+                .map_err(|e| StorageError::Redb(e.to_string()))?
+                .is_some()
+            {
+                return Err(StorageError::History(format!(
+                    "Duplicate sequence {seq_key}"
+                )));
+            }
 
             for ev in &event.evidence {
                 let k = format!("{}|{}", seal.book_id, ev.hash);
@@ -143,8 +230,6 @@ pub(crate) fn index_sealed_batch(
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
         }
     }
-    txn.commit()
-        .map_err(|e| StorageError::Redb(e.to_string()))?;
     Ok(())
 }
 
@@ -319,31 +404,32 @@ pub(crate) fn list_journal(
 pub(crate) fn get_sealed_by_seq(
     db: &Database,
     book_id: &str,
+    fiscal_year: u16,
     seq_no: u64,
 ) -> Result<(SealRecord, JournalEntry, EconomicEvent), StorageError> {
-    let journal = list_journal(db, book_id, None)?;
-    let (seal, entry) = journal
-        .into_iter()
-        .find(|(s, _)| s.seq_no == seq_no)
-        .ok_or_else(|| StorageError::EntryNotFound {
-            book_id: book_id.to_string(),
-            seq_no,
-        })?;
-
+    let missing = || StorageError::EntryNotFound {
+        book_id: book_id.to_string(),
+        fiscal_year,
+        seq_no,
+    };
     let txn = db
         .begin_read()
         .map_err(|e| StorageError::Redb(e.to_string()))?;
-    let ev_tbl = txn
-        .open_table(EVENT_BY_ID)
-        .map_err(|e| StorageError::Redb(e.to_string()))?;
-    let ev_key = entry.event_id.to_string();
-    let ev_bytes = ev_tbl
-        .get(ev_key.as_str())
-        .map_err(|e| StorageError::Redb(e.to_string()))?
-        .ok_or_else(|| StorageError::EntryNotFound {
-            book_id: book_id.to_string(),
-            seq_no,
-        })?;
-    let event: EconomicEvent = from_cbor(ev_bytes.value())?;
+    let read = |table: TableDefinition<&str, &[u8]>, key: &str| -> Result<Vec<u8>, StorageError> {
+        let tbl = txn
+            .open_table(table)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let bytes = tbl
+            .get(key)
+            .map_err(|e| StorageError::Redb(e.to_string()))?
+            .ok_or_else(missing)?;
+        Ok(bytes.value().to_vec())
+    };
+    let seal: SealRecord = from_cbor(&read(
+        SEAL_BY_SEQ,
+        &format!("{book_id}|{fiscal_year:04}|{seq_no:020}"),
+    )?)?;
+    let entry: JournalEntry = from_cbor(&read(ENTRY_BY_HASH, &seal.entry_hash)?)?;
+    let event = from_cbor(&read(EVENT_BY_ID, &entry.event_id.to_string())?)?;
     Ok((seal, entry, event))
 }

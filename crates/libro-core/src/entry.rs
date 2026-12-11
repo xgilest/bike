@@ -133,6 +133,16 @@ pub struct DraftEntry {
     pub event: EconomicEvent,
     pub entry: JournalEntry,
     pub entry_hash: HashHex,
+    /// Recomputed from sealed records when reading a pending batch.
+    #[serde(skip)]
+    pub posted_books: std::collections::BTreeSet<String>,
+}
+
+impl DraftEntry {
+    /// A common draft remains actionable until each applicable book has a seal.
+    pub fn pending_for(&self, book: &str) -> bool {
+        self.entry.book_scope.applies_to(book) && !self.posted_books.contains(book)
+    }
 }
 
 /// Pending draft batch stored as a single mutable `.cbor` file before approval/sealing.

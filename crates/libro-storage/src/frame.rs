@@ -3,7 +3,7 @@ use libro_core::to_canonical_cbor;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 
 const FRAME_MAGIC: [u8; 2] = *b"LB";
@@ -128,30 +128,36 @@ pub(crate) fn atomic_write(target: &Path, data: &[u8]) -> Result<(), StorageErro
         f.sync_all()?;
     }
     fs::rename(&tmp, target)?;
+    sync_parent(target)
+}
+
+/// Persist the directory entry as well as file contents on Unix filesystems.
+pub(crate) fn sync_parent(path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
-/// POSIX / Windows exclusive lockfile guard (`O_CREAT` | `O_EXCL`).
-pub(crate) struct LockGuard {
-    path: PathBuf,
-}
-
-impl LockGuard {
-    pub(crate) fn acquire(lock_path: PathBuf, book_id: &str) -> Result<Self, StorageError> {
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| StorageError::LockContention(book_id.to_string()))?;
-        Ok(Self { path: lock_path })
+pub(crate) fn remove_durable(path: &Path) -> Result<(), StorageError> {
+    match fs::remove_file(path) {
+        Ok(()) => sync_parent(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+/// Keep the lock file in place so every process locks the same inode.
+pub(crate) fn lock_operation(path: &Path) -> Result<File, StorageError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(file)
 }

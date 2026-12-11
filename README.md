@@ -23,3 +23,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release --example bench_throughput -- --count 10000 --check
 ```
+
+## Integrating an accounting client
+
+Use the `libro` Rust crate for client operations. Open a `LibroRepo`, pass an
+`EntryPayload` to `libro::propose`, inspect `libro::check`, then call
+`libro::approve` with the selected batch ID. Approval rechecks the kernel and
+each target book's configured pack against the current ledger before publishing.
+A rejected posting returns its validation report. Warnings are advisory.
+
+Annual sequence numbers restart in each book. For example,
+`libro reverse 12 --book pgc-es --fiscal-year 2025` reverses posting 12 of
+2025 in that book. MCP's `reverse_entry` accepts the same reference as
+`book`, `fiscal_year` and `seq_no`. The reversal is validated against the
+period and balances of its own posting date.

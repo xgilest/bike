@@ -1,5 +1,4 @@
 mod commands;
-mod input;
 mod mcp;
 
 use anyhow::Result;
@@ -89,12 +88,15 @@ enum Commands {
     Reverse {
         /// Sequential number of the official entry to reverse
         seq_no: u64,
+        /// Fiscal year of the original numbered entry
+        #[arg(long, alias = "year")]
+        fiscal_year: u16,
         /// Book containing the entry
         #[arg(long)]
         book: Option<String>,
         /// Reason for the reversal
-        #[arg(long, default_value = "Statutory reversing entry")]
-        reason: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Display the Trial Balance
@@ -201,15 +203,25 @@ fn main() -> Result<()> {
         },
         Commands::Pending => commands::cmd_pending(&workspace, cli.json),
         Commands::Check => commands::cmd_check(&workspace, cli.json),
-        Commands::Discard { id, all } => commands::cmd_discard(&workspace, cli.json, id, all),
+        Commands::Discard { id, all } => {
+            commands::cmd_discard(&workspace, cli.json, id.as_deref(), all)
+        }
         Commands::Approve { id, all, book } => {
             commands::cmd_approve(&workspace, cli.json, id.as_deref(), all, book.as_deref())
         }
         Commands::Reverse {
             seq_no,
+            fiscal_year,
             book,
             reason,
-        } => commands::cmd_reverse(&workspace, cli.json, seq_no, book.as_deref(), reason),
+        } => commands::cmd_reverse(
+            &workspace,
+            cli.json,
+            seq_no,
+            fiscal_year,
+            book.as_deref(),
+            reason,
+        ),
         Commands::Balance { book, period } => {
             commands::cmd_balance(&workspace, cli.json, book.as_deref(), period.as_deref())
         }

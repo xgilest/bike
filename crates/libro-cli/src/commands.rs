@@ -1,21 +1,39 @@
-use crate::input::{EntryPayload, parse_entry_input};
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use libro::{BatchReport, EntryPayload, LibroRepo};
 use libro_core::{Money, Severity, Side};
-use libro_rules::JurisdictionPack;
-use libro_storage::LibroRepo;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-fn load_repo_packs(repo: &LibroRepo) -> Result<Vec<(String, JurisdictionPack)>> {
-    let mut packs = Vec::with_capacity(repo.config.books.len());
-    for (book_id, cfg) in &repo.config.books {
-        packs.push((book_id.clone(), JurisdictionPack::load(&cfg.pack_id)?));
+fn print_report(batch: &BatchReport) {
+    println!(
+        "Draft [{}]: {} entries",
+        &batch.batch_id.to_string()[..8],
+        batch.count
+    );
+    for entry in &batch.entries {
+        for report in &entry.validations {
+            println!(
+                "  [{}] Book '{}': {}",
+                entry.description,
+                report.book,
+                if report.valid { "OK" } else { "ERROR" }
+            );
+            for diagnostic in &report.diagnostics {
+                let tag = match diagnostic.severity {
+                    Severity::Error => "ERROR",
+                    Severity::Warning => "WARN",
+                    Severity::Info => "INFO",
+                };
+                println!("    [{tag} {}] {}", diagnostic.rule_id, diagnostic.message);
+                if let Some(hint) = &diagnostic.hint {
+                    println!("      Hint: {hint}");
+                }
+            }
+        }
     }
-    Ok(packs)
 }
 
 pub(crate) fn cmd_init(
@@ -26,32 +44,24 @@ pub(crate) fn cmd_init(
     currency: &str,
     extra_books: Vec<String>,
 ) -> Result<()> {
-    let _ = JurisdictionPack::load(&standard)?;
-    let primary_book_id = if standard.starts_with("es-pgc") {
-        "pgc-es".to_string()
-    } else {
-        standard.clone()
-    };
-    let mut books = vec![(primary_book_id, standard)];
-    for item in extra_books {
-        let (b_id, p_id) = item
+    let mut additional = Vec::new();
+    for spec in extra_books {
+        let (book, pack) = spec
             .split_once(':')
-            .context("Use --book <book_id>:<pack_id> format (e.g. ifrs:ifrs-core)")?;
-        let _ = JurisdictionPack::load(p_id)?;
-        books.push((b_id.to_string(), p_id.to_string()));
+            .context("Use --book <book_id>:<pack_id>")?;
+        additional.push((book.to_owned(), pack.to_owned()));
     }
-
-    let repo = LibroRepo::init(workspace, entity, currency, books)?;
+    let repo = libro::initialize(workspace, entity, standard, currency, additional)?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&repo.config)?);
+        println!("{}", serde_json::to_string_pretty(&repo.config())?);
     } else {
         println!(
             "Initialized accounting repository for '{}' ({}) at {}",
-            repo.config.entity_name,
-            repo.config.functional_currency,
-            repo.root.display()
+            repo.config().entity_name,
+            repo.config().functional_currency,
+            repo.root().display()
         );
-        for b in repo.config.books.values() {
+        for b in repo.config().books.values() {
             println!("  - Book '{}': standard {}", b.book_id, b.pack_id);
         }
     }
@@ -65,13 +75,8 @@ pub(crate) fn cmd_accounts(
     book: Option<&str>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or(&repo.config.default_book);
-    let cfg = repo
-        .config
-        .books
-        .get(book_id)
-        .with_context(|| format!("Book '{book_id}' is not configured"))?;
-    let pack = JurisdictionPack::load(&cfg.pack_id)?;
+    let book_id = book.unwrap_or(&repo.config().default_book);
+    let pack = repo.pack(book_id)?;
     let results = pack.search_accounts(query.unwrap_or(""));
 
     if json_out {
@@ -101,124 +106,11 @@ pub(crate) fn cmd_entry_add(
     };
     let payload: EntryPayload =
         serde_json::from_str(&raw).context("Invalid entry or batch JSON payload")?;
-    let (payload_label, raw_entries) = match payload {
-        EntryPayload::BatchObject { label, entries } => (label, entries),
-        EntryPayload::Array(entries) => (None, entries),
-        EntryPayload::Single(one) => (None, vec![one]),
-    };
-    if raw_entries.is_empty() {
-        bail!("Entry batch cannot be empty.");
-    }
-    let final_label = batch.or(payload_label);
-
-    let mut pairs = Vec::with_capacity(raw_entries.len());
-    for input in raw_entries {
-        pairs.push(parse_entry_input(input, &repo.config.functional_currency)?);
-    }
-
-    let draft_batch = repo.save_draft_batch("default", final_label, pairs)?;
-    let packs = load_repo_packs(&repo)?;
-    let mut all_valid = true;
-    let mut entry_reports = Vec::with_capacity(draft_batch.entries.len());
-
-    for item in &draft_batch.entries {
-        let mut reports = Vec::new();
-        for (book_id, pack) in &packs {
-            if item.entry.book_scope.applies_to(book_id) {
-                let rep = pack.validate_entry(
-                    &repo,
-                    book_id,
-                    &item.event,
-                    &item.entry,
-                    Some(&format!("draft:{}", item.entry_id)),
-                )?;
-                if !rep.valid {
-                    all_valid = false;
-                }
-                reports.push(rep);
-            }
-        }
-        entry_reports.push((item, reports));
-    }
-
+    let report = libro::propose(&repo, "default", payload, batch)?;
     if json_out {
-        let results: Vec<_> = entry_reports
-            .iter()
-            .map(|(item, reps)| {
-                json!({
-                    "entry_id": item.entry_id,
-                    "description": item.entry.description,
-                    "valid": reps.iter().all(|r| r.valid),
-                    "validations": reps
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "batch_id": draft_batch.batch_id,
-                "label": draft_batch.label,
-                "count": draft_batch.entries.len(),
-                "valid": all_valid,
-                "entries": results
-            }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        let short_id = &draft_batch.batch_id.to_string()[..8];
-        let title = draft_batch.label.as_deref().unwrap_or_else(|| {
-            draft_batch
-                .entries
-                .first()
-                .map_or("Batch", |e| e.entry.description.as_str())
-        });
-        println!(
-            "Draft batch recorded [{short_id}] — {title} ({} {})",
-            draft_batch.entries.len(),
-            if draft_batch.entries.len() == 1 {
-                "entry"
-            } else {
-                "entries"
-            }
-        );
-        let mut error_entries = 0usize;
-        let mut total_us = 0u128;
-        for (item, reps) in &entry_reports {
-            if !reps.iter().all(|r| r.valid) {
-                error_entries += 1;
-            }
-            for r in reps {
-                total_us += r.duration_us;
-                if !r.valid || !r.diagnostics.is_empty() || draft_batch.entries.len() == 1 {
-                    let status = if r.valid { "OK" } else { "ERROR" };
-                    println!(
-                        "  [{}] Book '{}' ({}): {status} ({} µs)",
-                        item.entry.description, r.book, r.pack, r.duration_us
-                    );
-                    for d in &r.diagnostics {
-                        let tag = match d.severity {
-                            Severity::Error => "ERROR",
-                            Severity::Warning => "WARN",
-                            Severity::Info => "INFO",
-                        };
-                        println!("    [{tag} {}] {}", d.rule_id, d.message);
-                        if let Some(hint) = &d.hint {
-                            println!("      Hint: {hint}");
-                        }
-                    }
-                }
-            }
-        }
-        if all_valid {
-            println!(
-                "All {} entries valid ({total_us} µs total). Ready to approve with: libro approve {short_id}",
-                draft_batch.entries.len()
-            );
-        } else {
-            println!(
-                "{error_entries} of {} entries have regulatory errors.",
-                draft_batch.entries.len()
-            );
-        }
+        print_report(&report);
     }
     Ok(())
 }
@@ -263,109 +155,26 @@ pub(crate) fn cmd_pending(workspace: &Path, json_out: bool) -> Result<()> {
 
 pub(crate) fn cmd_check(workspace: &Path, json_out: bool) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let batches = repo.list_drafts()?;
-    let packs = load_repo_packs(&repo)?;
-    let mut out = Vec::new();
-    let mut any_error = false;
-    let mut total_entries = 0usize;
-    let mut detailed = Vec::new();
-
-    for b in &batches {
-        let mut batch_entry_results = Vec::new();
-        for item in &b.entries {
-            total_entries += 1;
-            let mut reports = Vec::new();
-            for (book_id, pack) in &packs {
-                if item.entry.book_scope.applies_to(book_id) {
-                    let rep = pack.validate_entry(
-                        &repo,
-                        book_id,
-                        &item.event,
-                        &item.entry,
-                        Some(&format!("draft:{}", item.entry_id)),
-                    )?;
-                    if !rep.valid {
-                        any_error = true;
-                    }
-                    reports.push(rep);
-                }
-            }
-            batch_entry_results.push((item, reports));
-        }
-        let entries_json: Vec<_> = batch_entry_results
-            .iter()
-            .map(|(item, reps)| {
-                json!({
-                    "entry_id": item.entry_id,
-                    "description": item.entry.description,
-                    "validations": reps
-                })
-            })
-            .collect();
-        out.push(json!({
-            "batch_id": b.batch_id,
-            "label": b.label,
-            "count": b.entries.len(),
-            "entries": entries_json
-        }));
-        detailed.push((b, batch_entry_results));
-    }
-
+    let results = libro::check(&repo)?;
+    let valid = results.iter().all(|b| b.valid);
+    let count: usize = results.iter().map(|b| b.count).sum();
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "valid": !any_error,
-                "checked_batches": batches.len(),
-                "checked_entries": total_entries,
-                "results": out
-            }))?
+            serde_json::to_string_pretty(
+                &json!({"valid":valid,"checked_batches":results.len(),"checked_entries":count,"results":results})
+            )?
         );
-    } else if batches.is_empty() {
-        println!("No pending entries to validate.");
     } else {
-        for (b, entry_results) in &detailed {
-            let short_id = &b.batch_id.to_string()[..8];
-            let title = b.label.as_deref().unwrap_or_else(|| {
-                b.entries
-                    .first()
-                    .map_or("Batch", |e| e.entry.description.as_str())
-            });
-            println!("Batch [{short_id}] — {title} ({} entries)", b.entries.len());
-            for (item, reps) in entry_results {
-                for r in reps {
-                    if !r.valid || !r.diagnostics.is_empty() || b.entries.len() == 1 {
-                        let status = if r.valid { "OK" } else { "ERROR" };
-                        println!(
-                            "  [{}] Book '{}' ({}): {status} ({} µs)",
-                            item.entry.description, r.book, r.pack, r.duration_us
-                        );
-                        for diag in &r.diagnostics {
-                            let tag = match diag.severity {
-                                Severity::Error => "ERROR",
-                                Severity::Warning => "WARN",
-                                Severity::Info => "INFO",
-                            };
-                            println!("    [{tag} {}] {}", diag.rule_id, diag.message);
-                            if let Some(hint) = &diag.hint {
-                                println!("      Hint: {hint}");
-                            }
-                        }
-                    }
-                }
-            }
+        for batch in &results {
+            print_report(batch);
         }
         println!(
-            "Validated {total_entries} pending entries across {} batches: {}",
-            batches.len(),
-            if any_error {
-                "REGULATORY ERRORS FOUND"
-            } else {
-                "ALL VALID"
-            }
+            "Checked {count} entries in {} pending batches.",
+            results.len()
         );
     }
-    if any_error {
+    if !valid {
         std::process::exit(1);
     }
     Ok(())
@@ -374,24 +183,14 @@ pub(crate) fn cmd_check(workspace: &Path, json_out: bool) -> Result<()> {
 pub(crate) fn cmd_discard(
     workspace: &Path,
     json_out: bool,
-    id: Option<String>,
+    id: Option<&str>,
     all: bool,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let batches = if all {
-        repo.list_drafts()?
-    } else if let Some(prefix) = id {
-        vec![repo.get_draft(&prefix)?]
-    } else {
-        bail!("Specify a batch ID (`libro discard <id>`) or pass `--all`.");
-    };
-
-    let mut discarded_ids = Vec::new();
-    for b in batches {
-        repo.remove_draft(b.batch_id)?;
-        discarded_ids.push(b.batch_id);
+    if !all && id.is_none() {
+        bail!("Specify a batch ID or pass --all.");
     }
-
+    let discarded_ids = libro::discard(&repo, if all { None } else { id })?;
     if json_out {
         println!(
             "{}",
@@ -415,44 +214,10 @@ pub(crate) fn cmd_approve(
     book: Option<&str>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let batches = if all {
-        repo.list_drafts()?
-    } else if let Some(prefix) = id {
-        vec![repo.get_draft(prefix)?]
-    } else {
-        bail!("Specify a batch ID (`libro approve <id>`) or pass `--all`.");
-    };
-
-    let packs = load_repo_packs(&repo)?;
-    for b in &batches {
-        for item in &b.entries {
-            for (book_id, pack) in &packs {
-                if let Some(target) = book
-                    && target != book_id
-                {
-                    continue;
-                }
-                if item.entry.book_scope.applies_to(book_id) {
-                    let rep = pack.validate_entry(
-                        &repo,
-                        book_id,
-                        &item.event,
-                        &item.entry,
-                        Some(&format!("draft:{}", item.entry_id)),
-                    )?;
-                    if !rep.valid {
-                        bail!(
-                            "Batch {} entry '{}' failed validation for book '{book_id}'. Run `libro check` for details.",
-                            &b.batch_id.to_string()[..8],
-                            item.entry.description
-                        );
-                    }
-                }
-            }
-        }
+    if !all && id.is_none() {
+        bail!("Specify a batch ID or pass --all.");
     }
-    let all_seals = repo.seal_drafts(&batches, book)?;
-
+    let all_seals = libro::approve(&repo, if all { None } else { id }, book)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&all_seals)?);
     } else if all_seals.len() <= 10 {
@@ -492,22 +257,18 @@ pub(crate) fn cmd_reverse(
     workspace: &Path,
     json_out: bool,
     seq_no: u64,
+    fiscal_year: u16,
     book: Option<&str>,
-    reason: String,
+    reason: Option<String>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or(&repo.config.default_book);
-    let (orig_seal, orig_entry, orig_event) = repo.get_sealed_by_seq(book_id, seq_no)?;
-    let today = Utc::now().date_naive();
-    let rev_entry = orig_entry.build_reversal(orig_seal.entry_hash, today, reason);
-    let draft = repo.save_draft("reversal", orig_event, rev_entry)?;
-    let seals = repo.seal_draft(&draft, Some(book_id))?;
-
+    let book_id = book.unwrap_or(&repo.config().default_book);
+    let seals = libro::reverse(&repo, book, fiscal_year, seq_no, None, reason)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&seals)?);
     } else if let Some(s) = seals.first() {
         println!(
-            "Reversed entry #{seq_no} in '{book_id}' via reversing entry #{} (hash {}...)",
+            "Reversed {fiscal_year} entry #{seq_no} in '{book_id}' via reversing entry #{} (hash {}...)",
             s.seq_no,
             &s.chain_hash[..12]
         );
@@ -522,27 +283,24 @@ pub(crate) fn cmd_balance(
     period: Option<&str>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or(&repo.config.default_book);
+    let book_id = book.unwrap_or(&repo.config().default_book);
     let rows = repo.trial_balance(book_id, period)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
         println!(
             "Trial Balance — book '{book_id}' ({}):",
-            repo.config.functional_currency
+            repo.config().functional_currency
         );
         println!(
             "{:<12} {:>14} {:>14} {:>14}",
             "Account", "Debit", "Credit", "Balance"
         );
-        let mut sum_d = 0i128;
-        let mut sum_c = 0i128;
+        let (sum_d, sum_c) = libro::balance_totals(&rows)?;
         for r in &rows {
-            sum_d += r.debit;
-            sum_c += r.credit;
-            let d = Money::from_minor(r.debit, &repo.config.functional_currency);
-            let c = Money::from_minor(r.credit, &repo.config.functional_currency);
-            let n = Money::from_minor(r.net, &repo.config.functional_currency);
+            let d = Money::from_minor(r.debit, &repo.config().functional_currency);
+            let c = Money::from_minor(r.credit, &repo.config().functional_currency);
+            let n = Money::from_minor(r.net, &repo.config().functional_currency);
             println!(
                 "{:<12} {:>14} {:>14} {:>14}",
                 r.account_id,
@@ -551,8 +309,8 @@ pub(crate) fn cmd_balance(
                 n.format_decimal()
             );
         }
-        let td = Money::from_minor(sum_d, &repo.config.functional_currency);
-        let tc = Money::from_minor(sum_c, &repo.config.functional_currency);
+        let td = Money::from_minor(sum_d, &repo.config().functional_currency);
+        let tc = Money::from_minor(sum_c, &repo.config().functional_currency);
         println!(
             "{:<12} {:>14} {:>14}",
             "TOTAL",
@@ -570,29 +328,8 @@ pub(crate) fn cmd_ledger(
     book: Option<&str>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or(&repo.config.default_book);
-    let journal = repo.list_journal(book_id, None)?;
-    let mut rows = Vec::new();
-    let mut running = 0i128;
-    for (seal, entry) in journal {
-        for line in entry.lines {
-            if line.account_id.starts_with(account) {
-                match line.side {
-                    Side::Debit => running += line.functional_amount.minor_units,
-                    Side::Credit => running -= line.functional_amount.minor_units,
-                }
-                rows.push(json!({
-                    "seq_no": seal.seq_no,
-                    "date": entry.posting_date,
-                    "account": line.account_id,
-                    "description": entry.description,
-                    "side": line.side,
-                    "amount": line.functional_amount.format_decimal(),
-                    "running_balance": Money::from_minor(running, &repo.config.functional_currency).format_decimal()
-                }));
-            }
-        }
-    }
+    let book_id = book.unwrap_or(&repo.config().default_book);
+    let rows = libro::account_ledger(&repo, book_id, account)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
@@ -600,13 +337,17 @@ pub(crate) fn cmd_ledger(
         for r in rows {
             println!(
                 "  #{:<4} {} | {:<8} | {:<6} {:>10} | bal {:>10} | {}",
-                r["seq_no"],
-                r["date"].as_str().unwrap_or(""),
-                r["account"].as_str().unwrap_or(""),
-                r["side"].as_str().unwrap_or(""),
-                r["amount"].as_str().unwrap_or(""),
-                r["running_balance"].as_str().unwrap_or(""),
-                r["description"].as_str().unwrap_or("")
+                r.seq_no,
+                r.date,
+                r.account,
+                if r.side == Side::Debit {
+                    "debit"
+                } else {
+                    "credit"
+                },
+                r.amount,
+                r.running_balance,
+                r.description
             );
         }
     }
@@ -620,7 +361,7 @@ pub(crate) fn cmd_journal(
     period: Option<&str>,
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or(&repo.config.default_book);
+    let book_id = book.unwrap_or(&repo.config().default_book);
     let entries = repo.list_journal(book_id, period)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&entries)?);
@@ -658,7 +399,7 @@ pub(crate) fn cmd_close(
     book: Option<String>,
 ) -> Result<()> {
     let mut repo = LibroRepo::open(workspace)?;
-    let book_id = book.unwrap_or_else(|| repo.config.default_book.clone());
+    let book_id = book.unwrap_or_else(|| repo.config().default_book.clone());
     repo.close_period(&book_id, period)?;
     if json_out {
         println!(
@@ -675,7 +416,7 @@ pub(crate) fn cmd_audit(workspace: &Path, json_out: bool, book: Option<String>) 
     let repo = LibroRepo::open(workspace)?;
     let book_ids: Vec<String> = match book {
         Some(b) => vec![b],
-        None => repo.config.books.keys().cloned().collect(),
+        None => repo.config().books.keys().cloned().collect(),
     };
     let mut reports = Vec::new();
     let mut all_ok = true;

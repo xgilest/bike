@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libro-rules = { path = "../libro-rules" }
 blake3.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true

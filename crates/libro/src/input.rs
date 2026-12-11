@@ -1,16 +1,17 @@
-use anyhow::{Context, Result, bail};
+use crate::Error;
+type Result<T> = std::result::Result<T, Error>;
 use chrono::NaiveDate;
 use libro_core::{
     BookScope, Currency, EconomicEvent, EvidenceRef, FixedRate, JournalEntry, Money, PostingLine,
     Side,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum EntryPayload {
+/// JSON input accepted by all clients: a single entry, an array, or a labeled batch.
+pub enum EntryPayload {
     BatchObject {
         label: Option<String>,
         entries: Vec<EntryInput>,
@@ -19,29 +20,73 @@ pub(crate) enum EntryPayload {
     Single(EntryInput),
 }
 
-#[derive(Deserialize)]
-pub(crate) struct EntryInput {
-    pub(crate) date: String,
-    pub(crate) description: String,
-    #[serde(default)]
-    pub(crate) book: Option<String>,
-    #[serde(default)]
-    pub(crate) counterparty_id: Option<String>,
-    #[serde(default)]
-    pub(crate) evidence_hash: Option<String>,
-    pub(crate) lines: Vec<LineInput>,
+impl<'de> Deserialize<'de> for EntryPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Batch {
+            label: Option<String>,
+            entries: Vec<EntryInput>,
+        }
+        let value = Value::deserialize(deserializer)?;
+        if value.is_array() {
+            serde_json::from_value(value)
+                .map(Self::Array)
+                .map_err(D::Error::custom)
+        } else if value.get("entries").is_some() {
+            let batch: Batch = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(Self::BatchObject {
+                label: batch.label,
+                entries: batch.entries,
+            })
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Single)
+                .map_err(D::Error::custom)
+        }
+    }
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum FxRateInput {
+pub struct EntryInput {
+    pub date: String,
+    pub description: String,
+    #[serde(default)]
+    pub book: Option<String>,
+    #[serde(default)]
+    pub counterparty_id: Option<String>,
+    #[serde(default)]
+    pub evidence_hash: Option<String>,
+    pub lines: Vec<LineInput>,
+}
+
+pub enum FxRateInput {
     Decimal(String),
     Rational {
         numerator: i128,
         denominator: i128,
-        #[serde(default)]
         source: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for FxRateInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Rational {
+            numerator: i128,
+            denominator: i128,
+            source: Option<String>,
+        }
+        let value = Value::deserialize(deserializer)?;
+        if let Value::String(decimal) = value {
+            return Ok(Self::Decimal(decimal));
+        }
+        let rate: Rational = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(Self::Rational {
+            numerator: rate.numerator,
+            denominator: rate.denominator,
+            source: rate.source,
+        })
+    }
 }
 
 impl FxRateInput {
@@ -62,36 +107,35 @@ impl FxRateInput {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct LineInput {
-    pub(crate) account: String,
-    pub(crate) side: Side,
+pub struct LineInput {
+    pub account: String,
+    pub side: Side,
     /// Exact decimal string (e.g. `"100.50"`). Mutually exclusive with `amount_minor`.
     #[serde(default)]
-    pub(crate) amount: Option<String>,
+    pub amount: Option<String>,
     /// Integer minor units (e.g. `10050` for 100.50 EUR). Mutually exclusive with `amount`.
     #[serde(default)]
-    pub(crate) amount_minor: Option<i128>,
+    pub amount_minor: Option<i128>,
     /// Optional line currency (ISO code, name, or unambiguous symbol); defaults to repository functional currency.
     #[serde(default)]
-    pub(crate) currency: Option<String>,
+    pub currency: Option<String>,
     /// Required when `currency` differs from repository functional currency (decimal string `"0.92"` or `{numerator, denominator}`).
     #[serde(default)]
-    pub(crate) fx_rate: Option<FxRateInput>,
+    pub fx_rate: Option<FxRateInput>,
     /// Optional explicit functional amount (decimal string); auto-computed via `fx_rate` when omitted.
     #[serde(default)]
-    pub(crate) functional_amount: Option<String>,
+    pub functional_amount: Option<String>,
     #[serde(default)]
-    pub(crate) tax_code: Option<String>,
+    pub tax_code: Option<String>,
     #[serde(default)]
-    pub(crate) dimensions: BTreeMap<String, String>,
+    pub dimensions: BTreeMap<String, String>,
 }
 
-pub(crate) fn parse_entry_input(
+pub fn parse_entry_input(
     input: EntryInput,
     functional_currency: &Currency,
 ) -> Result<(EconomicEvent, JournalEntry)> {
-    let date = NaiveDate::parse_from_str(&input.date, "%Y-%m-%d")
-        .context("Invalid date format (expected YYYY-MM-DD)")?;
+    let date = NaiveDate::parse_from_str(&input.date, "%Y-%m-%d").map_err(Error::Date)?;
 
     let mut evidence = Vec::new();
     if let Some(h) = input.evidence_hash {
@@ -121,16 +165,16 @@ pub(crate) fn parse_entry_input(
             (Some(dec), None) => Money::from_decimal(dec, &line_currency)?,
             (None, Some(minor)) => Money::from_minor(minor, &line_currency),
             (Some(_), Some(_)) => {
-                bail!(
+                return Err(Error::Input(format!(
                     "Line for account '{}' cannot set both 'amount' and 'amount_minor'",
                     l.account
-                );
+                )));
             }
             (None, None) => {
-                bail!(
+                return Err(Error::Input(format!(
                     "Line for account '{}' must specify either 'amount' (e.g. \"100.50\") or 'amount_minor'",
                     l.account
-                );
+                )));
             }
         };
 

@@ -7,13 +7,13 @@ license.workspace = true
 [dependencies]
 cel-interpreter.workspace = true
 libro-core = { path = "../libro-core" }
-libro-storage = { path = "../libro-storage" }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 wasmi.workspace = true
 
 [dev-dependencies]
+libro-storage = { path = "../libro-storage" }
 chrono.workspace = true
 uuid.workspace = true
 

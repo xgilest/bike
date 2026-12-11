@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/libro",
     "crates/libro-core",
     "crates/libro-storage",
     "crates/libro-rules",
