@@ -30,7 +30,7 @@ impl LibroRepo {
         let mut hashes = BTreeSet::new();
         for (event, entry) in items {
             self.check_scope(entry)?;
-            let fiscal_year = entry.fiscal_year()?;
+            let fiscal_year = entry.fiscal_year();
             let entry_hash = entry.canonical_hash()?;
             if hashes.insert(entry_hash.clone()) {
                 prepared.push((event, entry, fiscal_year, entry_hash));

@@ -1,18 +1,27 @@
 use crate::StorageError;
 use libro_core::{
-    EconomicEvent, HashHex, JournalEntry, SealRecord, Side, from_cbor, to_canonical_cbor,
+    AccountRecord, CounterpartyRecord, DimensionRecord, EconomicEvent, HashHex, JournalEntry,
+    MasterDataEvent, SealRecord, Side, TaxCodeRecord, from_cbor, to_canonical_cbor,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use uuid::Uuid;
 
 const ACCOUNT_BALANCES: TableDefinition<&str, &[u8]> = TableDefinition::new("account_balances");
 const EVIDENCE_INDEX: TableDefinition<&str, &str> = TableDefinition::new("evidence_index");
+const IDEMPOTENCY_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idempotency_index");
 const SEAL_BY_SEQ: TableDefinition<&str, &[u8]> = TableDefinition::new("seal_by_seq");
 const ENTRY_BY_HASH: TableDefinition<&str, &[u8]> = TableDefinition::new("entry_by_hash");
 const EVENT_BY_ID: TableDefinition<&str, &[u8]> = TableDefinition::new("event_by_id");
+const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("accounts");
+const COUNTERPARTIES: TableDefinition<&str, &[u8]> = TableDefinition::new("counterparties");
+const DIMENSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("dimensions");
+const DIMENSION_KEYS: TableDefinition<&str, u8> = TableDefinition::new("dimension_keys");
+const TAX_CODES: TableDefinition<&str, &[u8]> = TableDefinition::new("tax_codes");
+const TAX_PLAN_BOOKS: TableDefinition<&str, u8> = TableDefinition::new("tax_plan_books");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BalanceRow {
@@ -33,9 +42,16 @@ pub(crate) fn open_or_create_redb(path: &Path) -> Result<Database, StorageError>
     {
         let _ = txn.open_table(ACCOUNT_BALANCES);
         let _ = txn.open_table(EVIDENCE_INDEX);
+        let _ = txn.open_table(IDEMPOTENCY_INDEX);
         let _ = txn.open_table(SEAL_BY_SEQ);
         let _ = txn.open_table(ENTRY_BY_HASH);
         let _ = txn.open_table(EVENT_BY_ID);
+        let _ = txn.open_table(ACCOUNTS);
+        let _ = txn.open_table(COUNTERPARTIES);
+        let _ = txn.open_table(DIMENSIONS);
+        let _ = txn.open_table(DIMENSION_KEYS);
+        let _ = txn.open_table(TAX_CODES);
+        let _ = txn.open_table(TAX_PLAN_BOOKS);
     }
     txn.commit()
         .map_err(|e| StorageError::Redb(e.to_string()))?;
@@ -120,12 +136,28 @@ pub(crate) fn replace_index(
     let txn = db
         .begin_write()
         .map_err(|e| StorageError::Redb(e.to_string()))?;
-    for table in [EVENT_BY_ID, ENTRY_BY_HASH, SEAL_BY_SEQ, ACCOUNT_BALANCES] {
+    for table in [
+        EVENT_BY_ID,
+        ENTRY_BY_HASH,
+        SEAL_BY_SEQ,
+        ACCOUNT_BALANCES,
+        ACCOUNTS,
+        COUNTERPARTIES,
+        DIMENSIONS,
+    ] {
         txn.delete_table(table)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
     }
-    txn.delete_table(EVIDENCE_INDEX)
+    for table in [EVIDENCE_INDEX, IDEMPOTENCY_INDEX] {
+        txn.delete_table(table)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+    }
+    txn.delete_table(DIMENSION_KEYS)
         .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let _ = txn.open_table(ACCOUNTS);
+    let _ = txn.open_table(COUNTERPARTIES);
+    let _ = txn.open_table(DIMENSIONS);
+    let _ = txn.open_table(DIMENSION_KEYS);
     write_rows(&txn, rows)?;
     txn.commit().map_err(|e| StorageError::Redb(e.to_string()))
 }
@@ -146,6 +178,9 @@ fn write_rows(
             .map_err(|e| StorageError::Redb(e.to_string()))?;
         let mut evid_tbl = txn
             .open_table(EVIDENCE_INDEX)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut idemp_tbl = txn
+            .open_table(IDEMPOTENCY_INDEX)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
         let mut bal_tbl = txn
             .open_table(ACCOUNT_BALANCES)
@@ -187,11 +222,16 @@ fn write_rows(
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
             }
 
+            if let Some(key) = &event.idempotency_key {
+                let k = format!("{}|{key}", seal.book_id);
+                idemp_tbl
+                    .insert(k.as_str(), seal.entry_hash.as_str())
+                    .map_err(|e| StorageError::Redb(e.to_string()))?;
+            }
+
+            let period_str = entry.fiscal_period.as_canonical_str();
             for line in &entry.lines {
-                let k = format!(
-                    "{}|{}|{}",
-                    seal.book_id, entry.fiscal_period, line.account_id
-                );
+                let k = format!("{}|{}|{}", seal.book_id, period_str, line.account_id);
                 let slot = balance_deltas.entry(k).or_insert((0, 0));
                 match line.side {
                     Side::Debit => {
@@ -391,7 +431,7 @@ pub(crate) fn list_journal(
         {
             let entry: JournalEntry = from_cbor(entry_val.value())?;
             if let Some(pf) = period_filter
-                && entry.fiscal_period != pf
+                && entry.fiscal_period.as_canonical_str() != pf
             {
                 continue;
             }
@@ -432,4 +472,278 @@ pub(crate) fn get_sealed_by_seq(
     let entry: JournalEntry = from_cbor(&read(ENTRY_BY_HASH, &seal.entry_hash)?)?;
     let event = from_cbor(&read(EVENT_BY_ID, &entry.event_id.to_string())?)?;
     Ok((seal, entry, event))
+}
+
+pub(crate) fn has_idempotency_key(
+    db: &Database,
+    book_id: &str,
+    key: &str,
+) -> Result<Option<HashHex>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(IDEMPOTENCY_INDEX)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let k = format!("{book_id}|{key}");
+    let res = tbl
+        .get(k.as_str())
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+        .map(|v| v.value().to_string());
+    Ok(res)
+}
+
+pub(crate) fn apply_master_events(
+    db: &Database,
+    events: &[MasterDataEvent],
+) -> Result<(), StorageError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let txn = db
+        .begin_write()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    {
+        let mut acct_tbl = txn
+            .open_table(ACCOUNTS)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut cp_tbl = txn
+            .open_table(COUNTERPARTIES)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut dim_tbl = txn
+            .open_table(DIMENSIONS)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut dim_keys_tbl = txn
+            .open_table(DIMENSION_KEYS)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut tax_tbl = txn
+            .open_table(TAX_CODES)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let mut tax_books_tbl = txn
+            .open_table(TAX_PLAN_BOOKS)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+
+        for ev in events {
+            match ev {
+                MasterDataEvent::UpsertAccount(acct) => {
+                    let k = format!("{}|{}", acct.book_id, acct.code);
+                    let bytes = to_canonical_cbor(acct)?;
+                    acct_tbl
+                        .insert(k.as_str(), bytes.as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                }
+                MasterDataEvent::UpsertCounterparty(cp) => {
+                    let k = cp.counterparty_id.to_string();
+                    let bytes = to_canonical_cbor(cp)?;
+                    cp_tbl
+                        .insert(k.as_str(), bytes.as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                }
+                MasterDataEvent::UpsertDimension(dim) => {
+                    let k = format!("{}|{}", dim.key, dim.value);
+                    let bytes = to_canonical_cbor(dim)?;
+                    dim_tbl
+                        .insert(k.as_str(), bytes.as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                    dim_keys_tbl
+                        .insert(dim.key.as_str(), 1u8)
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                }
+                MasterDataEvent::UpsertTaxCode(tax) => {
+                    let k = format!("{}|{}", tax.book_id, tax.code);
+                    let bytes = to_canonical_cbor(tax)?;
+                    tax_tbl
+                        .insert(k.as_str(), bytes.as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                    tax_books_tbl
+                        .insert(tax.book_id.as_str(), 1u8)
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
+                }
+            }
+        }
+    }
+    txn.commit()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn get_account(
+    db: &Database,
+    book_id: &str,
+    code: &str,
+) -> Result<Option<AccountRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(ACCOUNTS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let k = format!("{book_id}|{code}");
+    match tbl
+        .get(k.as_str())
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+    {
+        Some(v) => Ok(Some(from_cbor(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn list_accounts(
+    db: &Database,
+    book_id: &str,
+) -> Result<Vec<AccountRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(ACCOUNTS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let prefix = format!("{book_id}|");
+    let mut out = Vec::new();
+    for item in tbl.iter().map_err(|e| StorageError::Redb(e.to_string()))? {
+        let (k, v) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
+        if k.value().starts_with(&prefix) {
+            out.push(from_cbor(v.value())?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_counterparty(
+    db: &Database,
+    id: Uuid,
+) -> Result<Option<CounterpartyRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(COUNTERPARTIES)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let k = id.to_string();
+    match tbl
+        .get(k.as_str())
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+    {
+        Some(v) => Ok(Some(from_cbor(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn list_counterparties(db: &Database) -> Result<Vec<CounterpartyRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(COUNTERPARTIES)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let mut out = Vec::new();
+    for item in tbl.iter().map_err(|e| StorageError::Redb(e.to_string()))? {
+        let (_, v) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
+        out.push(from_cbor(v.value())?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_dimension(
+    db: &Database,
+    key: &str,
+    value: &str,
+) -> Result<Option<DimensionRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(DIMENSIONS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let k = format!("{key}|{value}");
+    match tbl
+        .get(k.as_str())
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+    {
+        Some(v) => Ok(Some(from_cbor(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn has_dimension_key(db: &Database, key: &str) -> Result<bool, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(DIMENSION_KEYS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    Ok(tbl
+        .get(key)
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+        .is_some())
+}
+
+pub(crate) fn list_dimensions(db: &Database) -> Result<Vec<DimensionRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(DIMENSIONS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let mut out = Vec::new();
+    for item in tbl.iter().map_err(|e| StorageError::Redb(e.to_string()))? {
+        let (_, v) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
+        out.push(from_cbor(v.value())?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_tax_code(
+    db: &Database,
+    book_id: &str,
+    code: &str,
+) -> Result<Option<TaxCodeRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(TAX_CODES)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let k = format!("{book_id}|{code}");
+    match tbl
+        .get(k.as_str())
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+    {
+        Some(v) => Ok(Some(from_cbor(v.value())?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn has_tax_plan(db: &Database, book_id: &str) -> Result<bool, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(TAX_PLAN_BOOKS)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    Ok(tbl
+        .get(book_id)
+        .map_err(|e| StorageError::Redb(e.to_string()))?
+        .is_some())
+}
+
+pub(crate) fn list_tax_codes(
+    db: &Database,
+    book_id: &str,
+) -> Result<Vec<TaxCodeRecord>, StorageError> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let tbl = txn
+        .open_table(TAX_CODES)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    let prefix = format!("{book_id}|");
+    let mut out = Vec::new();
+    for item in tbl.iter().map_err(|e| StorageError::Redb(e.to_string()))? {
+        let (k, v) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
+        if k.value().starts_with(&prefix) {
+            out.push(from_cbor(v.value())?);
+        }
+    }
+    Ok(out)
 }

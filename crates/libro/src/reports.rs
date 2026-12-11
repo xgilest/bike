@@ -11,7 +11,7 @@ pub fn propose(
     label: Option<String>,
 ) -> Result<BatchReport, Error> {
     let (label, inputs) = match payload {
-        EntryPayload::Single(input) => (label, vec![input]),
+        EntryPayload::Single(input) => (label, vec![*input]),
         EntryPayload::Array(inputs) => (label, inputs),
         EntryPayload::BatchObject {
             label: embedded,
@@ -20,7 +20,13 @@ pub fn propose(
     };
     let items = inputs
         .into_iter()
-        .map(|input| parse_entry_input(input, &repo.config().functional_currency))
+        .map(|input| {
+            parse_entry_input(
+                input,
+                &repo.config().functional_currency,
+                &repo.config().fiscal_calendar,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let batch = repo.save_draft_batch(workspace, label, items)?;
     Ok(repo.check_draft(&batch)?)

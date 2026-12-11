@@ -3,7 +3,9 @@
 
 use super::LibroRepo;
 use chrono::NaiveDate;
-use libro_core::{BookScope, EconomicEvent, JournalEntry, Money, PostingLine, Side};
+use libro_core::{
+    BookScope, EconomicEvent, EntryKind, FiscalPeriod, JournalEntry, Money, PostingLine, Side,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,10 +34,14 @@ fn posting(amount: i128) -> (EconomicEvent, JournalEntry) {
     let date = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
     let event = EconomicEvent {
         event_id: Uuid::now_v7(),
-        occurred_at: date,
+        document_date: date,
+        accrual_date: date,
         description: amount.to_string(),
         evidence: Vec::new(),
         counterparty_id: None,
+        external_ref: None,
+        idempotency_key: None,
+        created_by: "test".into(),
         metadata: BTreeMap::new(),
     };
     let lines = [("572", Side::Debit), ("410", Side::Credit)]
@@ -48,8 +54,11 @@ fn posting(amount: i128) -> (EconomicEvent, JournalEntry) {
                 original_amount: money.clone(),
                 functional_amount: money,
                 fx_rate: None,
+                counterparty_id: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
+                tax_detail: None,
+                open_item: None,
             }
         })
         .collect();
@@ -57,7 +66,8 @@ fn posting(amount: i128) -> (EconomicEvent, JournalEntry) {
         event_id: event.event_id,
         book_scope: BookScope::Common,
         posting_date: date,
-        fiscal_period: "2026-03".into(),
+        fiscal_period: FiscalPeriod::month(2026, 3).unwrap(),
+        entry_kind: EntryKind::Standard,
         description: amount.to_string(),
         reverses: None,
         lines,

@@ -12,6 +12,7 @@ pub struct BatchValidation {
 #[derive(Default)]
 pub(super) struct Projection {
     pub(super) evidence: BTreeSet<String>,
+    pub(super) idempotency: BTreeSet<String>,
     movements: BTreeMap<String, BTreeMap<String, i128>>,
 }
 
@@ -35,12 +36,13 @@ impl Projection {
     }
 
     fn record(&mut self, entry: &JournalEntry) -> Result<(), RuleError> {
+        let period = entry.fiscal_period.as_canonical_str();
         for line in &entry.lines {
             let net = self
                 .movements
                 .entry(line.account_id.clone())
                 .or_default()
-                .entry(entry.fiscal_period.clone())
+                .entry(period.clone())
                 .or_default();
             *net = match line.side {
                 Side::Debit => net.checked_add(line.functional_amount.minor_units),
@@ -70,6 +72,9 @@ impl BatchValidation {
             projection
                 .evidence
                 .extend(event.evidence.iter().map(|ev| ev.hash.clone()));
+            if let Some(key) = &event.idempotency_key {
+                projection.idempotency.insert(key.clone());
+            }
         }
         Ok(report)
     }

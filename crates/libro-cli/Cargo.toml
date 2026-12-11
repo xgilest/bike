@@ -11,16 +11,16 @@ path = "src/main.rs"
 [dependencies]
 libro = { path = "../libro" }
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 libro-core = { path = "../libro-core" }
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 libro-rules = { path = "../libro-rules" }
 libro-storage = { path = "../libro-storage" }
-uuid.workspace = true
 
 [lints]
 workspace = true

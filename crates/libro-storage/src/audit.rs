@@ -63,7 +63,7 @@ pub(crate) fn audit_book(repo: &LibroRepo, book_id: &str) -> Result<AuditReport,
         let expected_seq = last
             .checked_add(1)
             .ok_or(StorageError::ArithmeticOverflow)?;
-        if seal.seq_no != expected_seq || entry.fiscal_year()? != seal.fiscal_year {
+        if seal.seq_no != expected_seq || entry.fiscal_year() != seal.fiscal_year {
             errors.push(format!(
                 "Invalid sequence or fiscal year at entry #{}.",
                 seal.seq_no

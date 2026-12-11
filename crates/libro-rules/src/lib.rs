@@ -1,7 +1,14 @@
 mod batch;
 pub use batch::BatchValidation;
 use cel_interpreter::{Context, Program, Value};
-use libro_core::{Diagnostic, EconomicEvent, JournalEntry, Severity, Side, validate_kernel_entry};
+use chrono::NaiveDate;
+use libro_core::{
+    AccountKind, AccountRecord, AccountStatus, CounterpartyRecord, Diagnostic, DimensionRecord,
+    EconomicEvent, FiscalCalendar, FixedRate, JournalEntry, PeriodKind, Severity, Side,
+    TaxCodeRecord, validate_kernel_entry,
+};
+use uuid::Uuid;
+
 /// Read-only accounting facts used by pack validation, including during an approval transaction.
 pub trait LedgerFacts {
     /// Verify that the source event and lines match a previously sealed posting in this book.
@@ -13,14 +20,22 @@ pub trait LedgerFacts {
         entry: &JournalEntry,
     ) -> Result<bool, RuleError>;
     fn currency_code(&self) -> &str;
+    fn fiscal_calendar(&self) -> &FiscalCalendar;
     fn period_closed(&self, book: &str, period: &str) -> bool;
     fn evidence_posted(&self, book: &str, hash: &str) -> Result<bool, RuleError>;
+    fn idempotency_posted(&self, book: &str, key: &str) -> Result<bool, RuleError>;
     fn balance_through(
         &self,
         book: &str,
         prefix: &str,
         period: &str,
     ) -> Result<(i128, i128), RuleError>;
+    fn account(&self, book: &str, code: &str) -> Result<Option<AccountRecord>, RuleError>;
+    fn counterparty(&self, id: Uuid) -> Result<Option<CounterpartyRecord>, RuleError>;
+    fn dimension(&self, key: &str, value: &str) -> Result<Option<DimensionRecord>, RuleError>;
+    fn has_dimension_key(&self, key: &str) -> Result<bool, RuleError>;
+    fn tax_code(&self, book: &str, code: &str) -> Result<Option<TaxCodeRecord>, RuleError>;
+    fn has_tax_plan(&self, book: &str) -> Result<bool, RuleError>;
 }
 
 use serde::{Deserialize, Serialize};
@@ -53,12 +68,35 @@ pub enum RuleError {
     Io(#[from] std::io::Error),
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDef {
     pub code: String,
     pub name: String,
     pub kind: String,
     pub normal_side: String,
+    #[serde(default = "default_true")]
+    pub is_postable: bool,
+    #[serde(default)]
+    pub requires_counterparty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxDef {
+    pub code: String,
+    pub name: String,
+    pub rate_numerator: i64,
+    pub rate_denominator: i64,
+    pub regime: String,
+    #[serde(default)]
+    pub account_prefix: Option<String>,
+    #[serde(default)]
+    pub valid_from: Option<NaiveDate>,
+    #[serde(default)]
+    pub valid_to: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +118,8 @@ pub struct PackSpec {
     pub default_currency: String,
     #[serde(default)]
     pub accounts: Vec<AccountDef>,
+    #[serde(default)]
+    pub taxes: Vec<TaxDef>,
     #[serde(default)]
     pub rules: Vec<RuleDef>,
 }
@@ -167,6 +207,73 @@ impl JurisdictionPack {
         })
     }
 
+    /// Converts the pack's Chart of Accounts template into event-sourced `AccountRecord`s
+    /// to seed a newly initialized book's Master Data catalog.
+    pub fn seed_account_records(&self, book_id: &str) -> Vec<AccountRecord> {
+        self.spec
+            .accounts
+            .iter()
+            .map(|a| {
+                let kind = match a.kind.to_lowercase().as_str() {
+                    "asset" => AccountKind::Asset,
+                    "liability" => AccountKind::Liability,
+                    "equity" => AccountKind::Equity,
+                    "revenue" => AccountKind::Revenue,
+                    _ => AccountKind::Expense,
+                };
+                let normal_side = match a.normal_side.to_lowercase().as_str() {
+                    "credit" => Side::Credit,
+                    _ => Side::Debit,
+                };
+                AccountRecord {
+                    book_id: book_id.to_string(),
+                    code: a.code.clone(),
+                    name: a.name.clone(),
+                    kind,
+                    normal_side,
+                    is_postable: a.is_postable,
+                    parent_code: None,
+                    requires_counterparty: a.requires_counterparty,
+                    status: AccountStatus::Active,
+                    valid_from: None,
+                    valid_to: None,
+                    version: 1,
+                }
+            })
+            .collect()
+    }
+
+    /// Converts the pack's Tax Plan template (`[[taxes]]`) into event-sourced `TaxCodeRecord`s
+    /// to seed a newly initialized book's Master Data catalog.
+    pub fn seed_tax_records(&self, book_id: &str) -> Vec<TaxCodeRecord> {
+        self.spec
+            .taxes
+            .iter()
+            .filter_map(|t| {
+                if t.rate_denominator <= 0 {
+                    return None;
+                }
+                let rate = FixedRate {
+                    numerator: i128::from(t.rate_numerator),
+                    denominator: i128::from(t.rate_denominator),
+                    source: None,
+                };
+                Some(TaxCodeRecord {
+                    book_id: book_id.to_string(),
+                    code: t.code.clone(),
+                    name: t.name.clone(),
+                    rate,
+                    regime: t.regime.clone(),
+                    account_prefix: t.account_prefix.clone(),
+                    active: true,
+                    valid_from: t.valid_from,
+                    valid_to: t.valid_to,
+                    version: 1,
+                })
+            })
+            .collect()
+    }
+
     /// Search accounts in the pack's Chart of Accounts (used by agents via MCP/CLI).
     pub fn search_accounts(&self, query: &str) -> Vec<&AccountDef> {
         let q = query.to_lowercase();
@@ -223,7 +330,48 @@ impl JurisdictionPack {
         let started = Instant::now();
         let mut diagnostics = validate_kernel_entry(entry, repo.currency_code(), entry_ref);
 
-        // 1. Validate Chart of Accounts prefixes
+        // 1. Master Data Referential Integrity & Idempotency (Accounts, Counterparties, Dimensions)
+        if let Some(key) = &event.idempotency_key
+            && (projection.idempotency.contains(key) || repo.idempotency_posted(book_id, key)?)
+        {
+            diagnostics.push(Diagnostic {
+                rule_id: "REF-007".into(),
+                severity: Severity::Error,
+                entry_ref: entry_ref.map(str::to_string),
+                line_index: None,
+                account: None,
+                message: format!(
+                    "Duplicate idempotency_key '{key}' already exists in book '{book_id}'."
+                ),
+                hint: Some("Use a unique idempotency_key for distinct economic events.".into()),
+            });
+        }
+
+        if let Some(cp_id) = event.counterparty_id {
+            match repo.counterparty(cp_id)? {
+                None => diagnostics.push(Diagnostic {
+                    rule_id: "REF-004".into(),
+                    severity: Severity::Error,
+                    entry_ref: entry_ref.map(str::to_string),
+                    line_index: None,
+                    account: None,
+                    message: format!("Counterparty '{cp_id}' is not registered in Master Data."),
+                    hint: Some("Register it first with `libro counterparty add`.".into()),
+                }),
+                Some(cp) if !cp.active => diagnostics.push(Diagnostic {
+                    rule_id: "REF-004".into(),
+                    severity: Severity::Error,
+                    entry_ref: entry_ref.map(str::to_string),
+                    line_index: None,
+                    account: None,
+                    message: format!("Counterparty '{}' ({cp_id}) is inactive.", cp.legal_name),
+                    hint: Some("Select an active counterparty.".into()),
+                }),
+                Some(_) => {}
+            }
+        }
+
+        let has_tax_plan = repo.has_tax_plan(book_id)?;
         for (idx, line) in entry.lines.iter().enumerate() {
             if !self.is_valid_account(&line.account_id) {
                 diagnostics.push(Diagnostic {
@@ -242,10 +390,243 @@ impl JurisdictionPack {
                     )),
                 });
             }
+
+            match repo.account(book_id, &line.account_id)? {
+                None => diagnostics.push(Diagnostic {
+                    rule_id: "REF-001".into(),
+                    severity: Severity::Error,
+                    entry_ref: entry_ref.map(str::to_string),
+                    line_index: Some(idx),
+                    account: Some(line.account_id.clone()),
+                    message: format!(
+                        "Account '{}' is not registered in book '{book_id}'.",
+                        line.account_id
+                    ),
+                    hint: Some(format!(
+                        "Register it with `libro account add {} --book {book_id}`.",
+                        line.account_id
+                    )),
+                }),
+                Some(acct) => {
+                    if !acct.is_postable {
+                        diagnostics.push(Diagnostic {
+                            rule_id: "REF-002".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Account '{}' ({}) is a header/group account and cannot receive direct postings.",
+                                acct.code, acct.name
+                            ),
+                            hint: Some("Post to a registered postable subaccount.".into()),
+                        });
+                    }
+                    if acct.status != AccountStatus::Active || !acct.is_valid_on(entry.posting_date)
+                    {
+                        diagnostics.push(Diagnostic {
+                            rule_id: "REF-003".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Account '{}' is {:?} or outside its validity window on {}.",
+                                acct.code, acct.status, entry.posting_date
+                            ),
+                            hint: Some("Use an active account valid on posting_date.".into()),
+                        });
+                    }
+                    if acct.requires_counterparty
+                        && line.counterparty_id.or(event.counterparty_id).is_none()
+                    {
+                        diagnostics.push(Diagnostic {
+                            rule_id: "REF-005".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Account '{}' ({}) requires a registered counterparty_id.",
+                                acct.code, acct.name
+                            ),
+                            hint: Some(
+                                "Attach a registered counterparty UUID to the event or line."
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if let Some(line_cp) = line.counterparty_id {
+                match repo.counterparty(line_cp)? {
+                    None => diagnostics.push(Diagnostic {
+                        rule_id: "REF-004".into(),
+                        severity: Severity::Error,
+                        entry_ref: entry_ref.map(str::to_string),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!("Line counterparty '{line_cp}' is not registered."),
+                        hint: Some("Register it with `libro counterparty add`.".into()),
+                    }),
+                    Some(cp) if !cp.active => diagnostics.push(Diagnostic {
+                        rule_id: "REF-004".into(),
+                        severity: Severity::Error,
+                        entry_ref: entry_ref.map(str::to_string),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!("Line counterparty '{}' is inactive.", cp.legal_name),
+                        hint: Some("Use an active counterparty.".into()),
+                    }),
+                    Some(_) => {}
+                }
+            }
+
+            for (dim_key, dim_val) in &line.dimensions {
+                if repo.has_dimension_key(dim_key)? {
+                    match repo.dimension(dim_key, dim_val)? {
+                        None => diagnostics.push(Diagnostic {
+                            rule_id: "REF-006".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Dimension '{dim_key}={dim_val}' is not registered in the dimension catalog."
+                            ),
+                            hint: Some(format!("Register it with `libro dimension add {dim_key} {dim_val}`.")),
+                        }),
+                        Some(d) if !d.active => diagnostics.push(Diagnostic {
+                            rule_id: "REF-006".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!("Dimension '{dim_key}={dim_val}' is inactive."),
+                            hint: Some("Use an active dimension value.".into()),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+            }
+
+            if has_tax_plan {
+                if let Some(code) = &line.tax_code {
+                    match repo.tax_code(book_id, code)? {
+                        None => diagnostics.push(Diagnostic {
+                            rule_id: "TAX-001".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Tax code '{code}' is not registered in the tax plan of book '{book_id}'."
+                            ),
+                            hint: Some(format!(
+                                "Use a code from `libro taxes --book {book_id}` or register it with `libro tax add`."
+                            )),
+                        }),
+                        Some(rec) if !rec.active || !rec.is_valid_on(entry.posting_date) => {
+                            diagnostics.push(Diagnostic {
+                                rule_id: "TAX-002".into(),
+                                severity: Severity::Error,
+                                entry_ref: entry_ref.map(str::to_string),
+                                line_index: Some(idx),
+                                account: Some(line.account_id.clone()),
+                                message: format!(
+                                    "Tax code '{}' is inactive or outside its validity window on {}.",
+                                    rec.code, entry.posting_date
+                                ),
+                                hint: Some("Use an active tax code valid on posting_date.".into()),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+
+                if let Some(td) = &line.tax_detail {
+                    match repo.tax_code(book_id, &td.tax_code)? {
+                        None => diagnostics.push(Diagnostic {
+                            rule_id: "TAX-001".into(),
+                            severity: Severity::Error,
+                            entry_ref: entry_ref.map(str::to_string),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Tax detail code '{}' is not registered in the tax plan of book '{book_id}'.",
+                                td.tax_code
+                            ),
+                            hint: Some(format!(
+                                "Use a code from `libro taxes --book {book_id}` or register it with `libro tax add`."
+                            )),
+                        }),
+                        Some(rec) => {
+                            if !rec.active || !rec.is_valid_on(entry.posting_date) {
+                                diagnostics.push(Diagnostic {
+                                    rule_id: "TAX-002".into(),
+                                    severity: Severity::Error,
+                                    entry_ref: entry_ref.map(str::to_string),
+                                    line_index: Some(idx),
+                                    account: Some(line.account_id.clone()),
+                                    message: format!(
+                                        "Tax code '{}' is inactive or outside its validity window on {}.",
+                                        rec.code, entry.posting_date
+                                    ),
+                                    hint: Some(
+                                        "Use an active tax code valid on posting_date.".into(),
+                                    ),
+                                });
+                            }
+                            if !rec.matches_rate(&td.rate) {
+                                diagnostics.push(Diagnostic {
+                                    rule_id: "TAX-003".into(),
+                                    severity: Severity::Error,
+                                    entry_ref: entry_ref.map(str::to_string),
+                                    line_index: Some(idx),
+                                    account: Some(line.account_id.clone()),
+                                    message: format!(
+                                        "Tax detail rate {}/{} does not match statutory rate {}/{} for tax code '{}'.",
+                                        td.rate.numerator,
+                                        td.rate.denominator,
+                                        rec.rate.numerator,
+                                        rec.rate.denominator,
+                                        rec.code
+                                    ),
+                                    hint: Some(
+                                        "Use the exact statutory rate defined in the book's tax plan."
+                                            .into(),
+                                    ),
+                                });
+                            }
+                            if let Some(ref regime) = td.regime
+                                && regime != &rec.regime
+                            {
+                                diagnostics.push(Diagnostic {
+                                    rule_id: "TAX-004".into(),
+                                    severity: Severity::Error,
+                                    entry_ref: entry_ref.map(str::to_string),
+                                    line_index: Some(idx),
+                                    account: Some(line.account_id.clone()),
+                                    message: format!(
+                                        "Tax detail regime '{regime}' does not match statutory regime '{}' for tax code '{}'.",
+                                        rec.regime, rec.code
+                                    ),
+                                    hint: Some(format!(
+                                        "Use regime '{}' or omit regime to inherit from the tax plan.",
+                                        rec.regime
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Precompute fast facts for CEL evaluation
-        let is_period_closed = repo.period_closed(book_id, &entry.fiscal_period);
+        let period_str = entry.fiscal_period.as_canonical_str();
+        let is_period_closed = repo.period_closed(book_id, &period_str);
 
         let mut has_dup_evidence = false;
         for ev in &event.evidence {
@@ -256,17 +637,24 @@ impl JurisdictionPack {
         }
 
         let evidence_present = !event.evidence.is_empty();
-        let counterparty_present = event
-            .counterparty_id
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let counterparty_present = event.counterparty_id.is_some()
+            || entry.lines.iter().any(|l| l.counterparty_id.is_some());
         let is_reversal = entry.reverses.is_some();
 
         // Snapshot line summaries for closures
         let line_accounts: Arc<Vec<String>> =
             Arc::new(entry.lines.iter().map(|l| l.account_id.clone()).collect());
-        let line_taxes: Arc<Vec<Option<String>>> =
-            Arc::new(entry.lines.iter().map(|l| l.tax_code.clone()).collect());
+        let line_taxes: Arc<Vec<Option<String>>> = Arc::new(
+            entry
+                .lines
+                .iter()
+                .map(|l| {
+                    l.tax_code
+                        .clone()
+                        .or_else(|| l.tax_detail.as_ref().map(|t| t.tax_code.clone()))
+                })
+                .collect(),
+        );
         let line_amounts: Arc<Vec<(String, Side, i128)>> = Arc::new(
             entry
                 .lines
@@ -290,9 +678,9 @@ impl JurisdictionPack {
                     projected_cache.entry(pref)
                 {
                     let pref_key = slot.key();
-                    let (d, c) = repo.balance_through(book_id, pref_key, &entry.fiscal_period)?;
+                    let (d, c) = repo.balance_through(book_id, pref_key, &period_str)?;
                     let mut net = (d - c)
-                        .checked_add(projection.net(pref_key, &entry.fiscal_period)?)
+                        .checked_add(projection.net(pref_key, &period_str)?)
                         .ok_or(RuleError::ArithmeticOverflow)?;
                     for (acc, side, amt) in line_amounts.iter() {
                         if acc.starts_with(pref_key.as_str()) {
@@ -452,7 +840,14 @@ impl JurisdictionPack {
         if is_period_closed {
             reject("PERIOD-001", "The posting period is closed.");
         }
-        if entry.fiscal_period != entry.posting_date.format("%Y-%m").to_string() {
+        let expected_period = repo.fiscal_calendar().period_for_date(entry.posting_date);
+        let period_matches = match entry.fiscal_period.kind {
+            PeriodKind::Opening | PeriodKind::Adjustment(_) => {
+                entry.fiscal_period.fiscal_year == expected_period.fiscal_year
+            }
+            PeriodKind::Month(_) | PeriodKind::Quarter(_) => entry.fiscal_period == expected_period,
+        };
+        if !period_matches {
             reject(
                 "PERIOD-002",
                 "The posting date must fall within the specified fiscal period.",

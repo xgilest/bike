@@ -1,9 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::NaiveDate;
-use libro_core::{BookScope, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Side};
+use libro_core::{
+    AccountKind, AccountRecord, AccountStatus, BookScope, CounterpartyRecord, CounterpartyRole,
+    DimensionRecord, EconomicEvent, EntryKind, EvidenceRef, FiscalPeriod, JournalEntry, Money,
+    PostingLine, Side,
+};
 use libro_storage::LibroRepo;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -12,6 +16,47 @@ fn temp_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("libro_test_{name}_{}", Uuid::now_v7()));
     fs::create_dir_all(&p).unwrap();
     p
+}
+
+fn seed_subaccount(
+    repo: &LibroRepo,
+    book_id: &str,
+    code: &str,
+    name: &str,
+    kind: AccountKind,
+    normal_side: Side,
+    requires_counterparty: bool,
+) {
+    repo.register_account(AccountRecord {
+        book_id: book_id.into(),
+        code: code.into(),
+        name: name.into(),
+        kind,
+        normal_side,
+        parent_code: None,
+        is_postable: true,
+        requires_counterparty,
+        status: AccountStatus::Active,
+        valid_from: Some(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()),
+        valid_to: None,
+        version: 1,
+    })
+    .unwrap();
+}
+
+fn seed_supplier(repo: &LibroRepo) -> Uuid {
+    let id = Uuid::now_v7();
+    repo.register_counterparty(CounterpartyRecord {
+        counterparty_id: id,
+        tax_id: Some("B12345678".into()),
+        legal_name: "Cloud Hosting SL".into(),
+        roles: BTreeSet::from([CounterpartyRole::Supplier]),
+        active: true,
+        effective_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+        version: 1,
+    })
+    .unwrap();
+    id
 }
 
 #[test]
@@ -28,23 +73,70 @@ fn seal_audit_and_rebuild_index_end_to_end() {
     )
     .unwrap();
 
+    for book in ["pgc-es", "ifrs"] {
+        seed_subaccount(
+            &repo,
+            book,
+            "6290000",
+            "Hosting Services",
+            AccountKind::Expense,
+            Side::Debit,
+            false,
+        );
+        seed_subaccount(
+            &repo,
+            book,
+            "4720000",
+            "Input VAT 21%",
+            AccountKind::Asset,
+            Side::Debit,
+            false,
+        );
+        seed_subaccount(
+            &repo,
+            book,
+            "4100000",
+            "Hosting Supplier Payable",
+            AccountKind::Liability,
+            Side::Credit,
+            true,
+        );
+    }
+    let supplier_id = seed_supplier(&repo);
+    repo.register_dimension(DimensionRecord {
+        key: "cost_center".into(),
+        value: "infra".into(),
+        label: "Infrastructure".into(),
+        active: true,
+        version: 1,
+    })
+    .unwrap();
+
+    let date = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
     let event = EconomicEvent {
         event_id: Uuid::now_v7(),
-        occurred_at: NaiveDate::from_ymd_opt(2026, 3, 10).unwrap(),
+        document_date: date,
+        accrual_date: date,
         description: "Hosting provider invoice".into(),
         evidence: vec![EvidenceRef {
             hash: "inv-2026-0001".into(),
             uri: None,
             kind: Some("invoice".into()),
         }],
-        counterparty_id: Some("B12345678".into()),
+        counterparty_id: Some(supplier_id),
+        external_ref: Some("INV-2026-0001".into()),
+        idempotency_key: Some("e2e-inv-0001".into()),
+        created_by: "test-suite".into(),
         metadata: BTreeMap::new(),
     };
+    let mut dims = BTreeMap::new();
+    dims.insert("cost_center".into(), "infra".into());
     let entry = JournalEntry {
         event_id: event.event_id,
         book_scope: BookScope::Common,
-        posting_date: NaiveDate::from_ymd_opt(2026, 3, 10).unwrap(),
-        fiscal_period: "2026-03".into(),
+        posting_date: date,
+        fiscal_period: FiscalPeriod::month(2026, 3).unwrap(),
+        entry_kind: EntryKind::Standard,
         description: "March hosting".into(),
         reverses: None,
         lines: vec![
@@ -54,8 +146,11 @@ fn seal_audit_and_rebuild_index_end_to_end() {
                 original_amount: Money::new(10_000, "EUR", 2),
                 functional_amount: Money::new(10_000, "EUR", 2),
                 fx_rate: None,
-                dimensions: BTreeMap::new(),
+                counterparty_id: None,
+                dimensions: dims,
                 tax_code: Some("IVA21".into()),
+                tax_detail: None,
+                open_item: None,
             },
             PostingLine {
                 account_id: "4720000".into(),
@@ -63,8 +158,11 @@ fn seal_audit_and_rebuild_index_end_to_end() {
                 original_amount: Money::new(2_100, "EUR", 2),
                 functional_amount: Money::new(2_100, "EUR", 2),
                 fx_rate: None,
+                counterparty_id: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
+                tax_detail: None,
+                open_item: None,
             },
             PostingLine {
                 account_id: "4100000".into(),
@@ -72,8 +170,11 @@ fn seal_audit_and_rebuild_index_end_to_end() {
                 original_amount: Money::new(12_100, "EUR", 2),
                 functional_amount: Money::new(12_100, "EUR", 2),
                 fx_rate: None,
+                counterparty_id: Some(supplier_id),
                 dimensions: BTreeMap::new(),
                 tax_code: None,
+                tax_detail: None,
+                open_item: None,
             },
         ],
     };
@@ -88,6 +189,16 @@ fn seal_audit_and_rebuild_index_end_to_end() {
 
     let rebuilt = repo.rebuild_index().unwrap();
     assert_eq!(rebuilt, 2);
+
+    // Master Data (accounts, counterparties, dimensions, tax plan) must survive a full redb index rebuild.
+    assert!(repo.get_account("pgc-es", "6290000").unwrap().is_some());
+    assert!(repo.get_counterparty(supplier_id).unwrap().is_some());
+    assert!(
+        repo.get_dimension("cost_center", "infra")
+            .unwrap()
+            .is_some()
+    );
+    assert!(repo.get_tax_code("pgc-es", "IVA21").unwrap().is_some());
 
     let tb = repo.trial_balance("pgc-es", Some("2026-03")).unwrap();
     assert_eq!(tb.len(), 3);
@@ -111,25 +222,60 @@ fn seal_batch_chains_and_audits_cleanly() {
     )
     .unwrap();
 
+    seed_subaccount(
+        &repo,
+        "pgc-es",
+        "6290001",
+        "Hosting Services",
+        AccountKind::Expense,
+        Side::Debit,
+        false,
+    );
+    seed_subaccount(
+        &repo,
+        "pgc-es",
+        "4720000",
+        "Input VAT 21%",
+        AccountKind::Asset,
+        Side::Debit,
+        false,
+    );
+    seed_subaccount(
+        &repo,
+        "pgc-es",
+        "4100001",
+        "Hosting Supplier Payable",
+        AccountKind::Liability,
+        Side::Credit,
+        true,
+    );
+    let supplier_id = seed_supplier(&repo);
+
     let mut batch = Vec::new();
+    let date = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
     for idx in 0..50usize {
         let event = EconomicEvent {
             event_id: Uuid::now_v7(),
-            occurred_at: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            document_date: date,
+            accrual_date: date,
             description: format!("Batch invoice #{idx}"),
             evidence: vec![EvidenceRef {
                 hash: format!("blake3:batch-inv-{idx}"),
                 uri: None,
                 kind: Some("invoice".into()),
             }],
-            counterparty_id: Some("B12345678".into()),
+            counterparty_id: Some(supplier_id),
+            external_ref: Some(format!("BATCH-{idx:04}")),
+            idempotency_key: Some(format!("batch-key-{idx}")),
+            created_by: "test-suite".into(),
             metadata: BTreeMap::new(),
         };
         let entry = JournalEntry {
             event_id: event.event_id,
             book_scope: BookScope::Specific("pgc-es".into()),
-            posting_date: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
-            fiscal_period: "2026-03".into(),
+            posting_date: date,
+            fiscal_period: FiscalPeriod::month(2026, 3).unwrap(),
+            entry_kind: EntryKind::Standard,
             description: format!("Batch entry #{idx}"),
             reverses: None,
             lines: vec![
@@ -139,8 +285,11 @@ fn seal_batch_chains_and_audits_cleanly() {
                     original_amount: Money::new(10_000, "EUR", 2),
                     functional_amount: Money::new(10_000, "EUR", 2),
                     fx_rate: None,
+                    counterparty_id: None,
                     dimensions: BTreeMap::new(),
                     tax_code: Some("IVA21".into()),
+                    tax_detail: None,
+                    open_item: None,
                 },
                 PostingLine {
                     account_id: "4720000".into(),
@@ -148,8 +297,11 @@ fn seal_batch_chains_and_audits_cleanly() {
                     original_amount: Money::new(2_100, "EUR", 2),
                     functional_amount: Money::new(2_100, "EUR", 2),
                     fx_rate: None,
+                    counterparty_id: None,
                     dimensions: BTreeMap::new(),
                     tax_code: None,
+                    tax_detail: None,
+                    open_item: None,
                 },
                 PostingLine {
                     account_id: "4100001".into(),
@@ -157,8 +309,11 @@ fn seal_batch_chains_and_audits_cleanly() {
                     original_amount: Money::new(12_100, "EUR", 2),
                     functional_amount: Money::new(12_100, "EUR", 2),
                     fx_rate: None,
+                    counterparty_id: Some(supplier_id),
                     dimensions: BTreeMap::new(),
                     tax_code: None,
+                    tax_detail: None,
+                    open_item: None,
                 },
             ],
         };

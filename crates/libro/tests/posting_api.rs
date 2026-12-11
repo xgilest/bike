@@ -21,7 +21,12 @@ impl Drop for Workspace {
 fn entry(repo: &LibroRepo, debit: &str, credit: &str) -> (EconomicEvent, JournalEntry) {
     let input:EntryInput=serde_json::from_value(json!({"date":"2001-01-02","description":"Posting","lines":[
         {"account":debit,"side":"debit","amount":"100"},{"account":credit,"side":"credit","amount":"100"}]})).unwrap();
-    parse_entry_input(input, &repo.config().functional_currency).unwrap()
+    parse_entry_input(
+        input,
+        &repo.config().functional_currency,
+        &repo.config().fiscal_calendar,
+    )
+    .unwrap()
 }
 
 fn rejected(err: &StorageError, rule: &str) {

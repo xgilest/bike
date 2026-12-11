@@ -2,17 +2,27 @@ pub mod cbor;
 pub mod currency;
 mod currency_data;
 pub mod entry;
+pub mod master;
 pub mod money;
+pub mod period;
 pub mod seal;
+pub mod view;
 
 pub use cbor::{from_cbor, hash_cbor, to_canonical_cbor};
 pub use currency::Currency;
 pub use entry::{
-    BookScope, Diagnostic, DraftBatch, DraftEntry, EconomicEvent, EvidenceRef, JournalEntry,
-    PostingLine, Severity, Side, parse_fiscal_year, validate_kernel_entry,
+    BookScope, Diagnostic, DraftBatch, DraftEntry, EconomicEvent, EntryKind, EvidenceRef,
+    JournalEntry, OpenItemAction, OpenItemRef, PostingLine, Severity, Side, TaxDetail,
+    validate_kernel_entry, validate_referential_integrity,
+};
+pub use master::{
+    AccountKind, AccountRecord, AccountStatus, CounterpartyRecord, CounterpartyRole,
+    DimensionRecord, MasterDataEvent, TaxCodeRecord,
 };
 pub use money::{FixedRate, Money};
+pub use period::{FiscalCalendar, FiscalPeriod, PeriodGranularity, PeriodKind};
 pub use seal::{GENESIS_HASH, HashHex, SealRecord};
+pub use view::{LedgerReadView, ProjectedLedgerView};
 
 use thiserror::Error;
 
@@ -22,7 +32,7 @@ pub enum CoreError {
     CborEncode(String),
     #[error("canonical CBOR deserialization failed: {0}")]
     CborDecode(String),
-    #[error("invalid fiscal period '{0}': expected YYYY-MM")]
+    #[error("invalid fiscal period '{0}': expected YYYY-MM, YYYY-Q1..Q4, YYYY-00, or YYYY-13..16")]
     InvalidFiscalPeriod(String),
     #[error("invalid currency code '{0}': expected 1-12 uppercase ASCII alphanumeric characters")]
     InvalidCurrency(String),

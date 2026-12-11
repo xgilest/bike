@@ -1,11 +1,17 @@
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use libro::{BatchReport, EntryPayload, LibroRepo};
-use libro_core::{Money, Severity, Side};
+use libro_core::{
+    AccountKind, AccountRecord, AccountStatus, CounterpartyRecord, CounterpartyRole,
+    DimensionRecord, FiscalCalendar, FixedRate, Money, PeriodGranularity, Severity, Side,
+    TaxCodeRecord,
+};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 fn print_report(batch: &BatchReport) {
     println!(
@@ -36,12 +42,15 @@ fn print_report(batch: &BatchReport) {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Direct CLI subcommand flag forwarding
 pub(crate) fn cmd_init(
     workspace: &Path,
     json_out: bool,
     entity: String,
     standard: String,
     currency: &str,
+    fiscal_start_month: u8,
+    quarterly: bool,
     extra_books: Vec<String>,
 ) -> Result<()> {
     let mut additional = Vec::new();
@@ -51,7 +60,15 @@ pub(crate) fn cmd_init(
             .context("Use --book <book_id>:<pack_id>")?;
         additional.push((book.to_owned(), pack.to_owned()));
     }
-    let repo = libro::initialize(workspace, entity, standard, currency, additional)?;
+    let granularity = if quarterly {
+        PeriodGranularity::Quarterly
+    } else {
+        PeriodGranularity::Monthly
+    };
+    let calendar = FiscalCalendar::new(fiscal_start_month, granularity, 1)?;
+    let repo = libro::initialize_with_calendar(
+        workspace, entity, standard, currency, calendar, additional,
+    )?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&repo.config())?);
     } else {
@@ -76,16 +93,255 @@ pub(crate) fn cmd_accounts(
 ) -> Result<()> {
     let repo = LibroRepo::open(workspace)?;
     let book_id = book.unwrap_or(&repo.config().default_book);
-    let pack = repo.pack(book_id)?;
-    let results = pack.search_accounts(query.unwrap_or(""));
+    let q = query.unwrap_or("").to_lowercase();
+    let results: Vec<_> = repo
+        .list_accounts(book_id)?
+        .into_iter()
+        .filter(|a| {
+            q.is_empty() || a.code.to_lowercase().contains(&q) || a.name.to_lowercase().contains(&q)
+        })
+        .collect();
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&results)?);
     } else {
-        println!("Chart of Accounts — {} (book '{book_id}'):", pack.spec.name);
+        println!(
+            "Chart of Accounts — book '{book_id}' ({} accounts):",
+            results.len()
+        );
         for a in results {
-            println!("  {:<8} {:<10} {}", a.code, a.kind, a.name);
+            let postable = if a.is_postable {
+                "postable"
+            } else {
+                "header  "
+            };
+            println!("  {:<10} {:?} | {postable} | {}", a.code, a.kind, a.name);
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // Direct CLI subcommand flag forwarding
+pub(crate) fn cmd_account_add(
+    workspace: &Path,
+    json_out: bool,
+    code: String,
+    name: String,
+    kind: &str,
+    book: Option<&str>,
+    header: bool,
+    requires_counterparty: bool,
+) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let book_id = book.unwrap_or(&repo.config().default_book).to_string();
+    let (acct_kind, normal_side) = match kind.to_lowercase().as_str() {
+        "asset" => (AccountKind::Asset, Side::Debit),
+        "liability" => (AccountKind::Liability, Side::Credit),
+        "equity" => (AccountKind::Equity, Side::Credit),
+        "revenue" => (AccountKind::Revenue, Side::Credit),
+        "expense" => (AccountKind::Expense, Side::Debit),
+        other => bail!(
+            "Invalid account kind '{other}' (expected asset|liability|equity|revenue|expense)"
+        ),
+    };
+    let record = repo.register_account(AccountRecord {
+        book_id,
+        code,
+        name,
+        kind: acct_kind,
+        normal_side,
+        is_postable: !header,
+        parent_code: None,
+        requires_counterparty,
+        status: AccountStatus::Active,
+        valid_from: None,
+        valid_to: None,
+        version: 1,
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "Registered account '{}' ({}) in book '{}' (v{})",
+            record.code, record.name, record.book_id, record.version
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_counterparty_add(
+    workspace: &Path,
+    json_out: bool,
+    legal_name: String,
+    tax_id: Option<String>,
+    role: &str,
+) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let cp_role = match role.to_lowercase().as_str() {
+        "customer" => CounterpartyRole::Customer,
+        "supplier" => CounterpartyRole::Supplier,
+        "employee" => CounterpartyRole::Employee,
+        "bank" => CounterpartyRole::Bank,
+        "tax_authority" => CounterpartyRole::TaxAuthority,
+        "intercompany" => CounterpartyRole::Intercompany,
+        _ => CounterpartyRole::Other,
+    };
+    let mut roles = BTreeSet::new();
+    roles.insert(cp_role);
+    let record = repo.register_counterparty(CounterpartyRecord {
+        counterparty_id: Uuid::now_v7(),
+        tax_id,
+        legal_name,
+        roles,
+        active: true,
+        effective_from: Utc::now().date_naive(),
+        version: 1,
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "Registered counterparty '{}' — ID: {} (v{})",
+            record.legal_name, record.counterparty_id, record.version
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_counterparty_list(workspace: &Path, json_out: bool) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let list = repo.list_counterparties()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+    } else if list.is_empty() {
+        println!("No counterparties registered.");
+    } else {
+        for cp in list {
+            println!(
+                "  {} | {} | tax_id={}",
+                cp.counterparty_id,
+                cp.legal_name,
+                cp.tax_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_dimension_add(
+    workspace: &Path,
+    json_out: bool,
+    key: String,
+    value: String,
+    label: Option<String>,
+) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let record = repo.register_dimension(DimensionRecord {
+        label: label.unwrap_or_else(|| value.clone()),
+        key,
+        value,
+        active: true,
+        version: 1,
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "Registered dimension '{}={}' ({}) v{}",
+            record.key, record.value, record.label, record.version
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_dimension_list(workspace: &Path, json_out: bool) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let list = repo.list_dimensions()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+    } else if list.is_empty() {
+        println!("No dimensions registered.");
+    } else {
+        for d in list {
+            println!("  {}={} ({})", d.key, d.value, d.label);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_taxes(
+    workspace: &Path,
+    json_out: bool,
+    query: Option<&str>,
+    book: Option<&str>,
+) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let book_id = book.unwrap_or(&repo.config().default_book);
+    let q = query.unwrap_or("").to_lowercase();
+    let results: Vec<_> = repo
+        .list_tax_codes(book_id)?
+        .into_iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.code.to_lowercase().contains(&q)
+                || t.name.to_lowercase().contains(&q)
+                || t.regime.to_lowercase().contains(&q)
+        })
+        .collect();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else if results.is_empty() {
+        println!("No tax codes registered for book '{book_id}'.");
+    } else {
+        println!("Tax Plan — book '{book_id}' ({} codes):", results.len());
+        for t in results {
+            println!(
+                "  {:<10} {}/{} | {:<14} | {}",
+                t.code, t.rate.numerator, t.rate.denominator, t.regime, t.name
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // Direct CLI subcommand flag forwarding
+pub(crate) fn cmd_tax_add(
+    workspace: &Path,
+    json_out: bool,
+    code: String,
+    name: String,
+    rate: &str,
+    regime: String,
+    account_prefix: Option<String>,
+    book: Option<&str>,
+) -> Result<()> {
+    let repo = LibroRepo::open(workspace)?;
+    let book_id = book.unwrap_or(&repo.config().default_book).to_string();
+    let parsed_rate = FixedRate::parse_decimal(rate, None)?;
+    let record = repo.register_tax_code(TaxCodeRecord {
+        book_id,
+        code,
+        name,
+        rate: parsed_rate,
+        regime,
+        account_prefix,
+        active: true,
+        valid_from: None,
+        valid_to: None,
+        version: 1,
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "Registered tax code '{}' ({}/{}, regime '{}') in book '{}' v{}",
+            record.code,
+            record.rate.numerator,
+            record.rate.denominator,
+            record.regime,
+            record.book_id,
+            record.version
+        );
     }
     Ok(())
 }

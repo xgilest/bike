@@ -1,7 +1,10 @@
 //! Shared accounting operations for applications, CLI commands and MCP tools.
 mod input;
 mod reports;
-pub use input::{EntryInput, EntryPayload, FxRateInput, LineInput, parse_entry_input};
+pub use input::{
+    EntryInput, EntryPayload, FxRateInput, LineInput, OpenItemInput, TaxDetailInput,
+    parse_entry_input,
+};
 pub use libro_core;
 use libro_core::{DraftBatch, SealRecord};
 pub use libro_storage::{LibroRepo, StorageError};
@@ -68,12 +71,31 @@ pub fn reverse(
     )
 }
 
-/// Initialize the primary book and optional parallel reporting books.
+/// Initialize the primary book and optional parallel reporting books with default calendar.
 pub fn initialize(
     workspace: &std::path::Path,
     entity: String,
     standard: String,
     currency: &str,
+    additional: Vec<(String, String)>,
+) -> Result<LibroRepo, StorageError> {
+    initialize_with_calendar(
+        workspace,
+        entity,
+        standard,
+        currency,
+        libro_core::FiscalCalendar::default(),
+        additional,
+    )
+}
+
+/// Initialize the primary book and optional parallel reporting books with a custom `FiscalCalendar`.
+pub fn initialize_with_calendar(
+    workspace: &std::path::Path,
+    entity: String,
+    standard: String,
+    currency: &str,
+    calendar: libro_core::FiscalCalendar,
     additional: Vec<(String, String)>,
 ) -> Result<LibroRepo, StorageError> {
     let primary = if standard.starts_with("es-pgc") {
@@ -83,5 +105,5 @@ pub fn initialize(
     };
     let mut books = vec![(primary, standard)];
     books.extend(additional);
-    LibroRepo::init(workspace, entity, currency, books)
+    LibroRepo::init_with_calendar(workspace, entity, currency, calendar, books)
 }

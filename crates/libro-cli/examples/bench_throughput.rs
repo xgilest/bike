@@ -3,11 +3,14 @@
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::Parser;
-use libro_core::{BookScope, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Side};
+use libro_core::{
+    AccountKind, AccountRecord, AccountStatus, BookScope, CounterpartyRecord, CounterpartyRole,
+    EconomicEvent, EntryKind, EvidenceRef, FiscalPeriod, JournalEntry, Money, PostingLine, Side,
+};
 use libro_rules::JurisdictionPack;
 use libro_storage::LibroRepo;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::Instant;
 use uuid::Uuid;
@@ -68,7 +71,7 @@ struct BenchMetrics {
     failures: Vec<String>,
 }
 
-fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
+fn build_sample(idx: usize, supplier_id: Uuid) -> Result<(EconomicEvent, JournalEntry)> {
     let day = ((idx % 28) + 1) as u32;
     let date = NaiveDate::from_ymd_opt(2026, 3, day)
         .ok_or_else(|| anyhow::anyhow!("invalid benchmark date"))?;
@@ -78,14 +81,18 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
 
     let event = EconomicEvent {
         event_id: Uuid::now_v7(),
-        occurred_at: date,
+        document_date: date,
+        accrual_date: date,
         description: format!("Supplier invoice #{idx}"),
         evidence: vec![EvidenceRef {
             hash: format!("blake3:bench-inv-{idx:06}"),
             uri: None,
             kind: Some("invoice".into()),
         }],
-        counterparty_id: Some("B12345678".into()),
+        counterparty_id: Some(supplier_id),
+        external_ref: Some(format!("BENCH-{idx:06}")),
+        idempotency_key: None,
+        created_by: "bench".into(),
         metadata: BTreeMap::new(),
     };
 
@@ -93,7 +100,8 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
         event_id: event.event_id,
         book_scope: BookScope::Specific("pgc-es".into()),
         posting_date: date,
-        fiscal_period: "2026-03".into(),
+        fiscal_period: FiscalPeriod::month(2026, 3)?,
+        entry_kind: EntryKind::Standard,
         description: format!("Cloud services #{idx}"),
         reverses: None,
         lines: vec![
@@ -103,8 +111,11 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
                 original_amount: Money::new(base, "EUR", 2),
                 functional_amount: Money::new(base, "EUR", 2),
                 fx_rate: None,
+                counterparty_id: None,
                 dimensions: BTreeMap::new(),
                 tax_code: Some("IVA21".into()),
+                tax_detail: None,
+                open_item: None,
             },
             PostingLine {
                 account_id: "4720000".into(),
@@ -112,8 +123,11 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
                 original_amount: Money::new(vat, "EUR", 2),
                 functional_amount: Money::new(vat, "EUR", 2),
                 fx_rate: None,
+                counterparty_id: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
+                tax_detail: None,
+                open_item: None,
             },
             PostingLine {
                 account_id: "4100001".into(),
@@ -121,8 +135,11 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
                 original_amount: Money::new(total, "EUR", 2),
                 functional_amount: Money::new(total, "EUR", 2),
                 fx_rate: None,
+                counterparty_id: Some(supplier_id),
                 dimensions: BTreeMap::new(),
                 tax_code: None,
+                tax_detail: None,
+                open_item: None,
             },
         ],
     };
@@ -145,9 +162,60 @@ fn main() -> Result<()> {
     )?;
     let pack = JurisdictionPack::load("es-pgc-2026")?;
 
+    let epoch =
+        NaiveDate::from_ymd_opt(2020, 1, 1).ok_or_else(|| anyhow::anyhow!("invalid epoch date"))?;
+    for (code, name, kind, side, req_cp) in [
+        (
+            "6290001",
+            "Cloud Services",
+            AccountKind::Expense,
+            Side::Debit,
+            false,
+        ),
+        (
+            "4720000",
+            "Input VAT 21%",
+            AccountKind::Asset,
+            Side::Debit,
+            false,
+        ),
+        (
+            "4100001",
+            "Cloud Supplier Payable",
+            AccountKind::Liability,
+            Side::Credit,
+            true,
+        ),
+    ] {
+        repo.register_account(AccountRecord {
+            book_id: "pgc-es".into(),
+            code: code.into(),
+            name: name.into(),
+            kind,
+            normal_side: side,
+            parent_code: None,
+            is_postable: true,
+            requires_counterparty: req_cp,
+            status: AccountStatus::Active,
+            valid_from: Some(epoch),
+            valid_to: None,
+            version: 1,
+        })?;
+    }
+    let supplier_id = Uuid::now_v7();
+    repo.register_counterparty(CounterpartyRecord {
+        counterparty_id: supplier_id,
+        tax_id: Some("B12345678".into()),
+        legal_name: "Benchmark Supplier SL".into(),
+        roles: BTreeSet::from([CounterpartyRole::Supplier]),
+        active: true,
+        effective_from: epoch,
+        version: 1,
+    })?;
+
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
-        items.push(build_sample(i)?);
+        items.push(build_sample(i, supplier_id)?);
     }
 
     // 1. Validate all N entries against es-pgc-2026 (Kernel + COA + CEL + redb)

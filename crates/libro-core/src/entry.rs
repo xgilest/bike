@@ -1,6 +1,9 @@
 use crate::cbor::hash_cbor;
 use crate::currency::Currency;
+use crate::master::AccountStatus;
 use crate::money::{FixedRate, Money};
+use crate::period::FiscalPeriod;
+use crate::view::LedgerReadView;
 use crate::{CoreError, HashHex};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -15,18 +18,87 @@ pub struct EvidenceRef {
     pub kind: Option<String>,
 }
 
-/// A real-world economic event (invoice, payroll, lease contract, bank transfer).
+/// Nature of a journal entry within the fiscal lifecycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    /// Opening balances carried forward (typically Period 0).
+    Opening,
+    /// Normal day-to-day operational journal entry.
+    #[default]
+    Standard,
+    /// Period-end or audit adjustment.
+    Adjustment,
+    /// Accrual / deferral entry (periodificación).
+    Accrual,
+    /// Statutory reversing entry linked to an original `entry_hash`.
+    Reversal,
+    /// Fiscal year-end P&L closing / balance sheet closing entry.
+    Closing,
+}
+
+/// Structured tax metadata on a tax posting line (enables statutory tax ledgers & SAF-T).
+///
+/// Completely jurisdiction-agnostic: valid `tax_code`s, statutory rates, and `regime` identifiers
+/// are defined by each book's active Jurisdiction Pack tax plan (and event-sourced `TaxCodeRecord`s),
+/// never hardcoded in `libro-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxDetail {
+    pub tax_code: String,
+    pub tax_base: Money,
+    /// Tax rate as an exact rational (e.g. `21/100` for 21% VAT or `725/10000` for 7.25% sales tax).
+    pub rate: FixedRate,
+    /// Optional jurisdiction-defined regime tag (e.g. `"general"`, `"exempt"`, `"reverse_charge"`, `"sales_tax"`).
+    #[serde(default)]
+    pub regime: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenItemAction {
+    /// Opens a new receivable/payable/bank item (e.g. an issued invoice).
+    Open,
+    /// Clears (partially or fully) an existing open item (e.g. a bank payment).
+    Clear,
+}
+
+/// Optional open-item reconciliation link for subledger accounts (customers, suppliers, banks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenItemRef {
+    pub open_item_id: Uuid,
+    pub action: OpenItemAction,
+}
+
+/// A real-world economic event (invoice, payroll, lease contract, bank transfer)
+/// carrying complete temporal and audit-trail metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EconomicEvent {
     pub event_id: Uuid,
-    pub occurred_at: NaiveDate,
+    /// Date printed on the source legal document (invoice/receipt issue date).
+    pub document_date: NaiveDate,
+    /// Economic accrual/value date (when the economic obligation or right arose).
+    pub accrual_date: NaiveDate,
     pub description: String,
+    /// External document identifier (e.g. supplier invoice number `"INV-2026-0042"`).
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    /// Deterministic idempotency key preventing duplicate postings from retrying agents.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Surrogate UUID referencing a registered `CounterpartyRecord` in the Master Data catalog.
+    #[serde(default)]
+    pub counterparty_id: Option<Uuid>,
+    /// Actor who proposed the event (agent ID or accountant identifier).
+    #[serde(default = "default_actor")]
+    pub created_by: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceRef>,
     #[serde(default)]
-    pub counterparty_id: Option<String>,
-    #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+}
+
+fn default_actor() -> String {
+    "local".to_string()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +135,20 @@ pub struct PostingLine {
     pub functional_amount: Money,
     #[serde(default)]
     pub fx_rate: Option<FixedRate>,
+    /// Optional line-level counterparty UUID (overrides `event.counterparty_id` when set).
+    #[serde(default)]
+    pub counterparty_id: Option<Uuid>,
     #[serde(default)]
     pub dimensions: BTreeMap<String, String>,
+    /// Lightweight tax code tag (e.g. `"IVA21"`, `"IRPF15"`).
     #[serde(default)]
     pub tax_code: Option<String>,
+    /// Optional structured tax breakdown (`tax_base`, `rate`, `regime`).
+    #[serde(default)]
+    pub tax_detail: Option<TaxDetail>,
+    /// Optional open-item reconciliation link (open/clear receivable or payable).
+    #[serde(default)]
+    pub open_item: Option<OpenItemRef>,
 }
 
 /// Double-entry journal entry linked to an `EconomicEvent`.
@@ -75,9 +157,12 @@ pub struct JournalEntry {
     pub event_id: Uuid,
     #[serde(default)]
     pub book_scope: BookScope,
+    #[serde(default)]
+    pub entry_kind: EntryKind,
+    /// Accounting date on which the entry impacts the General Ledger.
     pub posting_date: NaiveDate,
-    /// Format: `YYYY-MM` (e.g., `"2026-03"`).
-    pub fiscal_period: String,
+    /// Typed fiscal period (`Opening`, `Month(1..12)`, `Quarter(1..4)`, `Adjustment(13..16)`).
+    pub fiscal_period: FiscalPeriod,
     pub description: String,
     #[serde(default)]
     pub reverses: Option<HashHex>,
@@ -85,8 +170,8 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
-    pub fn fiscal_year(&self) -> Result<u16, CoreError> {
-        parse_fiscal_year(&self.fiscal_period)
+    pub fn fiscal_year(&self) -> u16 {
+        self.fiscal_period.fiscal_year
     }
 
     pub fn canonical_hash(&self) -> Result<HashHex, CoreError> {
@@ -99,6 +184,7 @@ impl JournalEntry {
         &self,
         original_hash: HashHex,
         posting_date: NaiveDate,
+        fiscal_period: FiscalPeriod,
         reason: String,
     ) -> Self {
         let reversed_lines = self
@@ -117,8 +203,9 @@ impl JournalEntry {
         Self {
             event_id: self.event_id,
             book_scope: self.book_scope.clone(),
+            entry_kind: EntryKind::Reversal,
             posting_date,
-            fiscal_period: posting_date.format("%Y-%m").to_string(),
+            fiscal_period,
             description: reason,
             reverses: Some(original_hash),
             lines: reversed_lines,
@@ -146,7 +233,6 @@ impl DraftEntry {
 }
 
 /// Pending draft batch stored as a single mutable `.cbor` file before approval/sealing.
-/// Works uniformly for both a single entry (`entries.len() == 1`) and bulk batches (e.g. payroll).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftBatch {
     pub batch_id: Uuid,
@@ -181,29 +267,7 @@ pub struct Diagnostic {
     pub hint: Option<String>,
 }
 
-pub fn parse_fiscal_year(period: &str) -> Result<u16, CoreError> {
-    let parts: Vec<&str> = period.split('-').collect();
-    if parts.len() != 2 || parts[0].len() != 4 || parts[1].len() != 2 {
-        return Err(CoreError::InvalidFiscalPeriod(period.to_string()));
-    }
-    let year: u16 = parts[0]
-        .parse()
-        .map_err(|_| CoreError::InvalidFiscalPeriod(period.to_string()))?;
-    let month: u8 = parts[1]
-        .parse()
-        .map_err(|_| CoreError::InvalidFiscalPeriod(period.to_string()))?;
-    if !(1..=12).contains(&month) {
-        return Err(CoreError::InvalidFiscalPeriod(period.to_string()));
-    }
-    Ok(year)
-}
-
-/// Universal accounting kernel validation (jurisdiction-agnostic):
-/// - Valid fiscal period
-/// - At least 2 lines
-/// - Strictly positive line amounts
-/// - Functional currency matches repository functional currency
-/// - Exact double-entry balance (`sum(Debit) == sum(Credit)`) with checked integer arithmetic
+/// Universal accounting kernel validation (pure, jurisdiction-agnostic, zero I/O).
 pub fn validate_kernel_entry(
     entry: &JournalEntry,
     functional_currency: &str,
@@ -212,15 +276,16 @@ pub fn validate_kernel_entry(
     let mut diags = Vec::new();
     let eref = entry_ref.map(str::to_string);
 
-    if parse_fiscal_year(&entry.fiscal_period).is_err() {
+    if entry.entry_kind == EntryKind::Reversal && entry.reverses.is_none() {
         diags.push(Diagnostic {
-            rule_id: "KERNEL-001".into(),
+            rule_id: "KERNEL-012".into(),
             severity: Severity::Error,
             entry_ref: eref.clone(),
             line_index: None,
             account: None,
-            message: format!("Invalid fiscal period '{}'", entry.fiscal_period),
-            hint: Some("Use YYYY-MM format (e.g., 2026-03).".into()),
+            message: "A reversal entry must reference the original entry's hash in `reverses`."
+                .into(),
+            hint: Some("Use `libro reverse <seq_no>` or populate `reverses`.".into()),
         });
     }
 
@@ -384,6 +449,49 @@ pub fn validate_kernel_entry(
             });
         }
 
+        if let Some(tax) = &line.tax_detail {
+            let target_curr = Currency {
+                code: line.functional_amount.currency.clone(),
+                scale: line.functional_amount.scale,
+                symbol: String::new(),
+            };
+            match tax.tax_base.convert_to(&target_curr, &tax.rate) {
+                Ok(expected_tax) if expected_tax != line.functional_amount => {
+                    diags.push(Diagnostic {
+                        rule_id: "KERNEL-013".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!(
+                            "Tax detail mismatch: base {} * ({}/{}) = {}, but line amount is {}.",
+                            tax.tax_base,
+                            tax.rate.numerator,
+                            tax.rate.denominator,
+                            expected_tax,
+                            line.functional_amount
+                        ),
+                        hint: Some(format!(
+                            "Adjust line amount to {} or fix tax_detail.tax_base/rate.",
+                            expected_tax.format_decimal()
+                        )),
+                    });
+                }
+                Err(_) => {
+                    diags.push(Diagnostic {
+                        rule_id: "KERNEL-013".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: "Invalid tax rate in tax_detail.".into(),
+                        hint: Some("Provide a positive rational tax rate (e.g. 21/100).".into()),
+                    });
+                }
+                Ok(_) => {}
+            }
+        }
+
         let updated = match line.side {
             Side::Debit => total_debit.checked_add(line.functional_amount.minor_units),
             Side::Credit => total_credit.checked_add(line.functional_amount.minor_units),
@@ -424,4 +532,196 @@ pub fn validate_kernel_entry(
     }
 
     diags
+}
+
+/// Validates Master Data referential integrity and idempotency against a `LedgerReadView`.
+pub fn validate_referential_integrity(
+    view: &dyn LedgerReadView,
+    book_id: &str,
+    event: &EconomicEvent,
+    entry: &JournalEntry,
+    entry_ref: Option<&str>,
+) -> Result<Vec<Diagnostic>, String> {
+    let mut diags = Vec::new();
+    let eref = entry_ref.map(str::to_string);
+
+    // 1. Idempotency check
+    if let Some(key) = &event.idempotency_key
+        && view.has_idempotency_key(book_id, key)?.is_some()
+    {
+        diags.push(Diagnostic {
+            rule_id: "REF-007".into(),
+            severity: Severity::Error,
+            entry_ref: eref.clone(),
+            line_index: None,
+            account: None,
+            message: format!(
+                "Duplicate idempotency_key '{key}' already exists in book '{book_id}'."
+            ),
+            hint: Some(
+                "This event was already posted or staged. Use a new idempotency_key for distinct events."
+                    .into(),
+            ),
+        });
+    }
+
+    // 2. Event-level counterparty check
+    if let Some(cp_id) = event.counterparty_id {
+        match view.get_counterparty(cp_id)? {
+            None => diags.push(Diagnostic {
+                rule_id: "REF-004".into(),
+                severity: Severity::Error,
+                entry_ref: eref.clone(),
+                line_index: None,
+                account: None,
+                message: format!(
+                    "Counterparty '{cp_id}' is not registered in the Master Data catalog."
+                ),
+                hint: Some("Register the counterparty first via `libro counterparty add`.".into()),
+            }),
+            Some(cp) if !cp.active => diags.push(Diagnostic {
+                rule_id: "REF-004".into(),
+                severity: Severity::Error,
+                entry_ref: eref.clone(),
+                line_index: None,
+                account: None,
+                message: format!("Counterparty '{}' ({cp_id}) is inactive.", cp.legal_name),
+                hint: Some("Reactivate the counterparty or select an active counterparty.".into()),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    // 3. Per-line Account, Counterparty, and Dimension referential integrity
+    for (idx, line) in entry.lines.iter().enumerate() {
+        let acct_opt = view.get_account(book_id, &line.account_id)?;
+        match acct_opt {
+            None => diags.push(Diagnostic {
+                rule_id: "REF-001".into(),
+                severity: Severity::Error,
+                entry_ref: eref.clone(),
+                line_index: Some(idx),
+                account: Some(line.account_id.clone()),
+                message: format!(
+                    "Account '{}' is not registered in book '{book_id}'.",
+                    line.account_id
+                ),
+                hint: Some(format!(
+                    "Register the account first with `libro account add {} --book {book_id}`.",
+                    line.account_id
+                )),
+            }),
+            Some(acct) => {
+                if !acct.is_postable {
+                    diags.push(Diagnostic {
+                        rule_id: "REF-002".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!(
+                            "Account '{}' ({}) is a header/group account and cannot receive direct postings.",
+                            acct.code, acct.name
+                        ),
+                        hint: Some(
+                            "Post to a registered postable subaccount under this group.".into(),
+                        ),
+                    });
+                }
+                if acct.status != AccountStatus::Active || !acct.is_valid_on(entry.posting_date) {
+                    diags.push(Diagnostic {
+                        rule_id: "REF-003".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!(
+                            "Account '{}' is {:?} or not valid on posting_date {}.",
+                            acct.code, acct.status, entry.posting_date
+                        ),
+                        hint: Some("Use an active account valid for the posting date.".into()),
+                    });
+                }
+                if acct.requires_counterparty {
+                    let effective_cp = line.counterparty_id.or(event.counterparty_id);
+                    if effective_cp.is_none() {
+                        diags.push(Diagnostic {
+                            rule_id: "REF-005".into(),
+                            severity: Severity::Error,
+                            entry_ref: eref.clone(),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "Account '{}' ({}) requires a registered counterparty_id.",
+                                acct.code, acct.name
+                            ),
+                            hint: Some(
+                                "Set counterparty_id on the event or posting line referencing a registered counterparty UUID."
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(line_cp) = line.counterparty_id {
+            match view.get_counterparty(line_cp)? {
+                None => diags.push(Diagnostic {
+                    rule_id: "REF-004".into(),
+                    severity: Severity::Error,
+                    entry_ref: eref.clone(),
+                    line_index: Some(idx),
+                    account: Some(line.account_id.clone()),
+                    message: format!("Line counterparty '{line_cp}' is not registered."),
+                    hint: Some("Register the counterparty via `libro counterparty add`.".into()),
+                }),
+                Some(cp) if !cp.active => diags.push(Diagnostic {
+                    rule_id: "REF-004".into(),
+                    severity: Severity::Error,
+                    entry_ref: eref.clone(),
+                    line_index: Some(idx),
+                    account: Some(line.account_id.clone()),
+                    message: format!(
+                        "Line counterparty '{}' ({line_cp}) is inactive.",
+                        cp.legal_name
+                    ),
+                    hint: Some("Select an active counterparty.".into()),
+                }),
+                Some(_) => {}
+            }
+        }
+
+        for (dim_key, dim_val) in &line.dimensions {
+            if view.has_dimension_key(dim_key)? {
+                match view.get_dimension(dim_key, dim_val)? {
+                    None => diags.push(Diagnostic {
+                        rule_id: "REF-006".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!(
+                            "Dimension '{dim_key}={dim_val}' is not registered in the dimension catalog."
+                        ),
+                        hint: Some(format!(
+                            "Register it via `libro dimension add {dim_key} {dim_val}` or use an existing value."
+                        )),
+                    }),
+                    Some(d) if !d.active => diags.push(Diagnostic {
+                        rule_id: "REF-006".into(),
+                        severity: Severity::Error,
+                        entry_ref: eref.clone(),
+                        line_index: Some(idx),
+                        account: Some(line.account_id.clone()),
+                        message: format!("Dimension '{dim_key}={dim_val}' is inactive."),
+                        hint: Some("Use an active dimension value.".into()),
+                    }),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    Ok(diags)
 }

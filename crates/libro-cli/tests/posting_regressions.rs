@@ -171,7 +171,18 @@ fn earlier_receipt_can_fund_a_later_draft_in_the_same_approval() {
 #[test]
 fn unknown_destination_is_rejected_and_partial_approval_preserves_other_books() {
     let repo = Workspace::new(&["--book", "ifrs:ifrs-core"]);
+    let cp = repo.json(&[
+        "counterparty",
+        "add",
+        "Test Supplier SL",
+        "--tax-id",
+        "B12345678",
+        "--role",
+        "supplier",
+    ]);
+    let cp_id = cp["counterparty_id"].as_str().unwrap();
     let mut posting = entry(2026, "572", "410", "100");
+    posting["counterparty_id"] = json!(cp_id);
     posting["book"] = json!("misspelled");
     assert!(
         !repo
@@ -180,7 +191,8 @@ fn unknown_destination_is_rejected_and_partial_approval_preserves_other_books() 
             .success()
     );
     assert_eq!(repo.json(&["pending"]), json!([]));
-    let common = entry(2026, "572", "410", "100");
+    let mut common = entry(2026, "572", "410", "100");
+    common["counterparty_id"] = json!(cp_id);
     posting["book"] = json!("ifrs");
     repo.add(&json!([common, posting]));
     let primary = ["approve", "--all", "--book", "pgc-es"];
@@ -336,7 +348,16 @@ fn proposal_inputs_have_identical_money_dimensions_and_diagnostics_across_client
 #[test]
 fn cli_reverses_only_the_selected_projection_of_a_common_posting() {
     let repo = Workspace::new(&["--book", "ifrs:ifrs-core"]);
-    repo.add(&entry(2001, "572", "410", "25"));
+    let cp = repo.json(&[
+        "counterparty",
+        "add",
+        "Test Supplier SL",
+        "--role",
+        "supplier",
+    ]);
+    let mut posting = entry(2001, "572", "410", "25");
+    posting["counterparty_id"] = cp["counterparty_id"].clone();
+    repo.add(&posting);
     repo.approve();
     let reversed = repo.json(&["reverse", "1", "--book", "ifrs", "--fiscal-year", "2001"]);
     assert_eq!(reversed.as_array().unwrap().len(), 1);

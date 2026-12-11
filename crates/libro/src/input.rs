@@ -2,8 +2,8 @@ use crate::Error;
 type Result<T> = std::result::Result<T, Error>;
 use chrono::NaiveDate;
 use libro_core::{
-    BookScope, Currency, EconomicEvent, EvidenceRef, FixedRate, JournalEntry, Money, PostingLine,
-    Side,
+    BookScope, Currency, EconomicEvent, EntryKind, EvidenceRef, FiscalCalendar, FiscalPeriod,
+    FixedRate, JournalEntry, Money, OpenItemAction, OpenItemRef, PostingLine, Side, TaxDetail,
 };
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::Value;
@@ -17,7 +17,7 @@ pub enum EntryPayload {
         entries: Vec<EntryInput>,
     },
     Array(Vec<EntryInput>),
-    Single(EntryInput),
+    Single(Box<EntryInput>),
 }
 
 impl<'de> Deserialize<'de> for EntryPayload {
@@ -40,6 +40,7 @@ impl<'de> Deserialize<'de> for EntryPayload {
             })
         } else {
             serde_json::from_value(value)
+                .map(Box::new)
                 .map(Self::Single)
                 .map_err(D::Error::custom)
         }
@@ -48,12 +49,30 @@ impl<'de> Deserialize<'de> for EntryPayload {
 
 #[derive(Deserialize)]
 pub struct EntryInput {
-    pub date: String,
+    /// Shorthand date used as default for `posting_date`, `document_date`, and `accrual_date`.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub posting_date: Option<String>,
+    #[serde(default)]
+    pub document_date: Option<String>,
+    #[serde(default)]
+    pub accrual_date: Option<String>,
+    #[serde(default)]
+    pub fiscal_period: Option<String>,
+    #[serde(default)]
+    pub entry_kind: EntryKind,
     pub description: String,
     #[serde(default)]
     pub book: Option<String>,
     #[serde(default)]
-    pub counterparty_id: Option<String>,
+    pub external_ref: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub counterparty_id: Option<Uuid>,
+    #[serde(default)]
+    pub created_by: Option<String>,
     #[serde(default)]
     pub evidence_hash: Option<String>,
     pub lines: Vec<LineInput>,
@@ -107,26 +126,42 @@ impl FxRateInput {
 }
 
 #[derive(Deserialize)]
+pub struct TaxDetailInput {
+    pub tax_code: String,
+    pub tax_base: String,
+    pub rate: FxRateInput,
+    #[serde(default)]
+    pub regime: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OpenItemInput {
+    pub open_item_id: Uuid,
+    pub action: OpenItemAction,
+}
+
+#[derive(Deserialize)]
 pub struct LineInput {
     pub account: String,
     pub side: Side,
-    /// Exact decimal string (e.g. `"100.50"`). Mutually exclusive with `amount_minor`.
     #[serde(default)]
     pub amount: Option<String>,
-    /// Integer minor units (e.g. `10050` for 100.50 EUR). Mutually exclusive with `amount`.
     #[serde(default)]
     pub amount_minor: Option<i128>,
-    /// Optional line currency (ISO code, name, or unambiguous symbol); defaults to repository functional currency.
     #[serde(default)]
     pub currency: Option<String>,
-    /// Required when `currency` differs from repository functional currency (decimal string `"0.92"` or `{numerator, denominator}`).
     #[serde(default)]
     pub fx_rate: Option<FxRateInput>,
-    /// Optional explicit functional amount (decimal string); auto-computed via `fx_rate` when omitted.
     #[serde(default)]
     pub functional_amount: Option<String>,
     #[serde(default)]
+    pub counterparty_id: Option<Uuid>,
+    #[serde(default)]
     pub tax_code: Option<String>,
+    #[serde(default)]
+    pub tax_detail: Option<TaxDetailInput>,
+    #[serde(default)]
+    pub open_item: Option<OpenItemInput>,
     #[serde(default)]
     pub dimensions: BTreeMap<String, String>,
 }
@@ -134,8 +169,29 @@ pub struct LineInput {
 pub fn parse_entry_input(
     input: EntryInput,
     functional_currency: &Currency,
+    calendar: &FiscalCalendar,
 ) -> Result<(EconomicEvent, JournalEntry)> {
-    let date = NaiveDate::parse_from_str(&input.date, "%Y-%m-%d").map_err(Error::Date)?;
+    let posting_date = match (input.posting_date.as_deref(), input.date.as_deref()) {
+        (Some(p), _) => NaiveDate::parse_from_str(p, "%Y-%m-%d").map_err(Error::Date)?,
+        (None, Some(d)) => NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(Error::Date)?,
+        (None, None) => {
+            return Err(Error::Input(
+                "Entry must specify 'posting_date' (or shorthand 'date')".into(),
+            ));
+        }
+    };
+    let document_date = match input.document_date.as_deref() {
+        Some(d) => NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(Error::Date)?,
+        None => posting_date,
+    };
+    let accrual_date = match input.accrual_date.as_deref() {
+        Some(d) => NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(Error::Date)?,
+        None => document_date,
+    };
+    let fiscal_period = match input.fiscal_period.as_deref() {
+        Some(p) => FiscalPeriod::parse(p)?,
+        None => calendar.period_for_date(posting_date),
+    };
 
     let mut evidence = Vec::new();
     if let Some(h) = input.evidence_hash {
@@ -148,10 +204,14 @@ pub fn parse_entry_input(
 
     let event = EconomicEvent {
         event_id: Uuid::now_v7(),
-        occurred_at: date,
+        document_date,
+        accrual_date,
         description: input.description.clone(),
-        evidence,
+        external_ref: input.external_ref,
+        idempotency_key: input.idempotency_key,
         counterparty_id: input.counterparty_id,
+        created_by: input.created_by.unwrap_or_else(|| "libro".to_string()),
+        evidence,
         metadata: BTreeMap::new(),
     };
 
@@ -190,9 +250,23 @@ pub fn parse_entry_input(
         } else if let Some(rate) = &fx_rate {
             orig.convert_to(functional_currency, rate)?
         } else {
-            // Preserve foreign original_amount; kernel validation (KERNEL-009) will report missing fx_rate clearly.
             Money::from_minor(orig.minor_units, functional_currency)
         };
+
+        let tax_detail = match l.tax_detail {
+            Some(td) => Some(TaxDetail {
+                tax_code: td.tax_code,
+                tax_base: Money::from_decimal(&td.tax_base, functional_currency)?,
+                rate: td.rate.into_fixed_rate()?,
+                regime: td.regime,
+            }),
+            None => None,
+        };
+
+        let open_item = l.open_item.map(|oi| OpenItemRef {
+            open_item_id: oi.open_item_id,
+            action: oi.action,
+        });
 
         lines.push(PostingLine {
             account_id: l.account,
@@ -200,8 +274,11 @@ pub fn parse_entry_input(
             original_amount: orig,
             functional_amount: func,
             fx_rate,
+            counterparty_id: l.counterparty_id,
             dimensions: l.dimensions,
             tax_code: l.tax_code,
+            tax_detail,
+            open_item,
         });
     }
 
@@ -211,8 +288,9 @@ pub fn parse_entry_input(
             Some(b) => BookScope::Specific(b),
             None => BookScope::Common,
         },
-        posting_date: date,
-        fiscal_period: date.format("%Y-%m").to_string(),
+        entry_kind: input.entry_kind,
+        posting_date,
+        fiscal_period,
         description: input.description,
         reverses: None,
         lines,

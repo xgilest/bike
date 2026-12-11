@@ -14,6 +14,7 @@ pub enum FrameType {
     EconomicEvent = 1,
     JournalEntry = 2,
     SealRecord = 3,
+    MasterDataEvent = 4,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -23,6 +24,7 @@ impl TryFrom<u8> for FrameType {
             1 => Ok(FrameType::EconomicEvent),
             2 => Ok(FrameType::JournalEntry),
             3 => Ok(FrameType::SealRecord),
+            4 => Ok(FrameType::MasterDataEvent),
             other => Err(format!("unknown frame type {other}")),
         }
     }

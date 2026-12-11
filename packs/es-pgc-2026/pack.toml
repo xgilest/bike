@@ -45,18 +45,21 @@ code = "400"
 name = "Trade payables (suppliers)"
 kind = "liability"
 normal_side = "credit"
+requires_counterparty = true
 
 [[accounts]]
 code = "410"
 name = "Creditors for services rendered"
 kind = "liability"
 normal_side = "credit"
+requires_counterparty = true
 
 [[accounts]]
 code = "430"
 name = "Trade receivables (customers)"
 kind = "asset"
 normal_side = "debit"
+requires_counterparty = true
 
 [[accounts]]
 code = "465"
@@ -223,3 +226,72 @@ description = "Group 6 expenses should reference supporting documentation (invoi
 when = "has_account_prefix('6') && !is_reversal()"
 assert = "evidence_present()"
 hint = "Attach the source document hash in event.evidence for audit traceability."
+
+# ---------------------------------------------------------------------------
+# Statutory Tax Plan (Spain — IVA & IRPF)
+# ---------------------------------------------------------------------------
+
+[[taxes]]
+code = "IVA21"
+name = "Standard VAT 21% (IVA General)"
+rate_numerator = 21
+rate_denominator = 100
+regime = "general"
+
+[[taxes]]
+code = "IVA10"
+name = "Reduced VAT 10% (IVA Reducido)"
+rate_numerator = 10
+rate_denominator = 100
+regime = "reduced"
+
+[[taxes]]
+code = "IVA4"
+name = "Super-reduced VAT 4% (IVA Superreducido)"
+rate_numerator = 4
+rate_denominator = 100
+regime = "super_reduced"
+
+[[taxes]]
+code = "IVA0"
+name = "Exempt VAT 0% (Exento de IVA)"
+rate_numerator = 0
+rate_denominator = 1
+regime = "exempt"
+
+[[taxes]]
+code = "IVA-ISP"
+name = "Reverse Charge VAT (Inversión del Sujeto Pasivo)"
+rate_numerator = 0
+rate_denominator = 1
+regime = "reverse_charge"
+
+[[taxes]]
+code = "IVA-IC"
+name = "Intra-EU VAT (Operación Intracomunitaria)"
+rate_numerator = 0
+rate_denominator = 1
+regime = "intra_eu"
+
+[[taxes]]
+code = "IVA-EXP"
+name = "Export VAT 0% (Exportación)"
+rate_numerator = 0
+rate_denominator = 1
+regime = "export"
+
+[[taxes]]
+code = "IRPF15"
+name = "Professional Withholding Tax 15% (Retención IRPF)"
+rate_numerator = 15
+rate_denominator = 100
+regime = "withholding"
+account_prefix = "4751"
+
+[[taxes]]
+code = "IRPF7"
+name = "New Professional Withholding Tax 7% (Retención IRPF Inicio Actividad)"
+rate_numerator = 7
+rate_denominator = 100
+regime = "withholding"
+account_prefix = "4751"

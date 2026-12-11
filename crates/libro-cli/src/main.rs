@@ -37,18 +37,57 @@ enum Commands {
         /// Functional currency (ISO code, name, or unambiguous symbol: e.g. EUR, euro, €, JPY, yen)
         #[arg(long, default_value = "EUR")]
         currency: String,
+        /// Fiscal year start month (1=Jan, 4=Apr, 7=Jul, 10=Oct)
+        #[arg(long, default_value_t = 1)]
+        fiscal_start_month: u8,
+        /// Use quarterly operating periods (Q1..Q4) instead of monthly (01..12)
+        #[arg(long)]
+        quarterly: bool,
         /// Additional parallel books as `<book>:<pack>` (e.g. `--book ifrs:ifrs-core`)
         #[arg(long = "book")]
         extra_books: Vec<String>,
     },
 
-    /// Search the active Chart of Accounts
+    /// Search registered accounts in the repository's Master Data catalog
     Accounts {
         /// Filter by account code prefix or name (e.g. 472, VAT, 629)
         query: Option<String>,
         /// Book ID to inspect
         #[arg(long)]
         book: Option<String>,
+    },
+
+    /// Manage Chart of Accounts Master Data
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+
+    /// Manage Counterparties Master Data (customers, suppliers, employees, banks)
+    Counterparty {
+        #[command(subcommand)]
+        action: CounterpartyAction,
+    },
+
+    /// Manage Analytical Dimensions Master Data (cost centers, projects)
+    Dimension {
+        #[command(subcommand)]
+        action: DimensionAction,
+    },
+
+    /// List registered tax codes in a book's Tax Plan
+    Taxes {
+        /// Filter by tax code, name, or regime
+        query: Option<String>,
+        /// Book ID to inspect
+        #[arg(long)]
+        book: Option<String>,
+    },
+
+    /// Manage Tax Plan Master Data (VAT, GST, sales tax, withholdings)
+    Tax {
+        #[command(subcommand)]
+        action: TaxAction,
     },
 
     /// Manage accounting journal entries
@@ -149,6 +188,71 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum AccountAction {
+    /// Register a new account or subaccount in a book's Chart of Accounts
+    Add {
+        code: String,
+        name: String,
+        #[arg(long, default_value = "expense")]
+        kind: String,
+        #[arg(long)]
+        book: Option<String>,
+        #[arg(long)]
+        header: bool,
+        #[arg(long)]
+        requires_counterparty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CounterpartyAction {
+    /// Register a new counterparty (customer, supplier, employee, bank, tax authority)
+    Add {
+        legal_name: String,
+        #[arg(long)]
+        tax_id: Option<String>,
+        #[arg(long, default_value = "supplier")]
+        role: String,
+    },
+    /// List registered counterparties
+    List,
+}
+
+#[derive(Subcommand)]
+enum DimensionAction {
+    /// Register a valid analytical dimension value (e.g. `cost_center` ENG)
+    Add {
+        key: String,
+        value: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List registered analytical dimensions
+    List,
+}
+
+#[derive(Subcommand)]
+enum TaxAction {
+    /// Register a tax code in a book's Tax Plan (e.g. `libro tax add US-CA "CA Sales Tax" --rate 0.0725 --regime sales_tax`)
+    Add {
+        code: String,
+        name: String,
+        /// Exact decimal rate (e.g. "0.21" for 21%, "0.0725" for 7.25%)
+        #[arg(long)]
+        rate: String,
+        /// Jurisdiction-defined regime identifier (e.g. `general`, `exempt`, `reverse_charge`, `sales_tax`)
+        #[arg(long, default_value = "general")]
+        regime: String,
+        /// Optional ledger account prefix associated with this tax (e.g. 472, 4751)
+        #[arg(long)]
+        account_prefix: Option<String>,
+        /// Target book ID (defaults to repo default book)
+        #[arg(long)]
+        book: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum EntryAction {
     /// Propose one entry or a batch of entries (single JSON object, JSON array, or `{label, entries}`)
     Add {
@@ -184,6 +288,8 @@ fn main() -> Result<()> {
             entity,
             standard,
             currency,
+            fiscal_start_month,
+            quarterly,
             extra_books,
         } => commands::cmd_init(
             &workspace,
@@ -191,11 +297,68 @@ fn main() -> Result<()> {
             entity,
             standard,
             &currency,
+            fiscal_start_month,
+            quarterly,
             extra_books,
         ),
         Commands::Accounts { query, book } => {
             commands::cmd_accounts(&workspace, cli.json, query.as_deref(), book.as_deref())
         }
+        Commands::Account { action } => match action {
+            AccountAction::Add {
+                code,
+                name,
+                kind,
+                book,
+                header,
+                requires_counterparty,
+            } => commands::cmd_account_add(
+                &workspace,
+                cli.json,
+                code,
+                name,
+                &kind,
+                book.as_deref(),
+                header,
+                requires_counterparty,
+            ),
+        },
+        Commands::Counterparty { action } => match action {
+            CounterpartyAction::Add {
+                legal_name,
+                tax_id,
+                role,
+            } => commands::cmd_counterparty_add(&workspace, cli.json, legal_name, tax_id, &role),
+            CounterpartyAction::List => commands::cmd_counterparty_list(&workspace, cli.json),
+        },
+        Commands::Dimension { action } => match action {
+            DimensionAction::Add { key, value, label } => {
+                commands::cmd_dimension_add(&workspace, cli.json, key, value, label)
+            }
+            DimensionAction::List => commands::cmd_dimension_list(&workspace, cli.json),
+        },
+        Commands::Taxes { query, book } => {
+            commands::cmd_taxes(&workspace, cli.json, query.as_deref(), book.as_deref())
+        }
+        Commands::Tax { action } => match action {
+            TaxAction::Add {
+                code,
+                name,
+                rate,
+                regime,
+                account_prefix,
+                book,
+            } => commands::cmd_tax_add(
+                &workspace,
+                cli.json,
+                code,
+                name,
+                &rate,
+                regime,
+                account_prefix,
+                book.as_deref(),
+            ),
+        },
         Commands::Entry { action } => match action {
             EntryAction::Add { file, batch } => {
                 commands::cmd_entry_add(&workspace, cli.json, file, batch)

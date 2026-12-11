@@ -1,6 +1,8 @@
 use crate::{LibroRepo, StorageError};
-use libro_core::DraftBatch;
-use libro_core::{EconomicEvent, JournalEntry};
+use libro_core::{
+    AccountRecord, CounterpartyRecord, DimensionRecord, DraftBatch, EconomicEvent, FiscalCalendar,
+    JournalEntry, TaxCodeRecord,
+};
 use libro_rules::{BatchValidation, JurisdictionPack, LedgerFacts, RuleError, ValidationReport};
 use serde::Serialize;
 use uuid::Uuid;
@@ -25,8 +27,12 @@ impl LedgerFacts for LibroRepo {
         let (_, _, source) = self
             .get_sealed_by_seq(book, seal.fiscal_year, seal.seq_no)
             .map_err(map_err)?;
-        let expected =
-            original.build_reversal(hash.into(), entry.posting_date, entry.description.clone());
+        let expected = original.build_reversal(
+            hash.into(),
+            entry.posting_date,
+            entry.fiscal_period,
+            entry.description.clone(),
+        );
         Ok(
             source == *event
                 && expected.lines == entry.lines
@@ -35,6 +41,9 @@ impl LedgerFacts for LibroRepo {
     }
     fn currency_code(&self) -> &str {
         &self.config.functional_currency.code
+    }
+    fn fiscal_calendar(&self) -> &FiscalCalendar {
+        &self.config.fiscal_calendar
     }
     fn period_closed(&self, book: &str, period: &str) -> bool {
         self.config
@@ -47,6 +56,11 @@ impl LedgerFacts for LibroRepo {
             .map(|found| found.is_some())
             .map_err(|e| RuleError::Facts(e.to_string()))
     }
+    fn idempotency_posted(&self, book: &str, key: &str) -> Result<bool, RuleError> {
+        self.has_idempotency_key(book, key)
+            .map(|found| found.is_some())
+            .map_err(|e| RuleError::Facts(e.to_string()))
+    }
     fn balance_through(
         &self,
         book: &str,
@@ -55,6 +69,28 @@ impl LedgerFacts for LibroRepo {
     ) -> Result<(i128, i128), RuleError> {
         self.account_prefix_balance(book, prefix, Some(period))
             .map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn account(&self, book: &str, code: &str) -> Result<Option<AccountRecord>, RuleError> {
+        self.get_account(book, code)
+            .map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn counterparty(&self, id: Uuid) -> Result<Option<CounterpartyRecord>, RuleError> {
+        self.get_counterparty(id)
+            .map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn dimension(&self, key: &str, value: &str) -> Result<Option<DimensionRecord>, RuleError> {
+        self.get_dimension(key, value)
+            .map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn has_dimension_key(&self, key: &str) -> Result<bool, RuleError> {
+        LibroRepo::has_dimension_key(self, key).map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn tax_code(&self, book: &str, code: &str) -> Result<Option<TaxCodeRecord>, RuleError> {
+        self.get_tax_code(book, code)
+            .map_err(|e| RuleError::Facts(e.to_string()))
+    }
+    fn has_tax_plan(&self, book: &str) -> Result<bool, RuleError> {
+        LibroRepo::has_tax_plan(self, book).map_err(|e| RuleError::Facts(e.to_string()))
     }
 }
 
@@ -148,7 +184,8 @@ impl LibroRepo {
         reason: String,
     ) -> Result<Vec<libro_core::SealRecord>, StorageError> {
         let (seal, entry, event) = self.get_sealed_by_seq(book, fiscal_year, sequence)?;
-        let mut reversal = entry.build_reversal(seal.entry_hash, date, reason);
+        let rev_period = self.config.fiscal_calendar.period_for_date(date);
+        let mut reversal = entry.build_reversal(seal.entry_hash, date, rev_period, reason);
         reversal.book_scope = libro_core::BookScope::Specific(book.into());
         self.seal_batch(&[(event, reversal)], Some(book))
     }

@@ -5,6 +5,7 @@ pub mod error;
 pub mod frame;
 pub mod index;
 mod legacy_recovery;
+mod master;
 mod objects;
 mod posting;
 mod recovery;
@@ -22,7 +23,8 @@ pub use validation::{BatchReport, EntryReport};
 use crate::frame::atomic_write;
 use ed25519_dalek::SigningKey;
 use libro_core::{
-    Currency, EconomicEvent, HashHex, JournalEntry, SealRecord, from_cbor, to_canonical_cbor,
+    Currency, EconomicEvent, FiscalCalendar, FiscalPeriod, HashHex, JournalEntry, MasterDataEvent,
+    SealRecord, from_cbor, to_canonical_cbor,
 };
 use rand::rngs::OsRng;
 use redb::Database;
@@ -45,6 +47,8 @@ pub struct RepoConfig {
     pub version: u32,
     pub entity_name: String,
     pub functional_currency: Currency,
+    #[serde(default)]
+    pub fiscal_calendar: FiscalCalendar,
     pub default_book: String,
     pub books: BTreeMap<String, BookConfig>,
     pub local_pubkey_hex: String,
@@ -88,14 +92,36 @@ impl LibroRepo {
         functional_currency: &str,
         books: Vec<(String, String)>,
     ) -> Result<Self, StorageError> {
+        Self::init_with_calendar(
+            workspace_root,
+            entity_name,
+            functional_currency,
+            FiscalCalendar::default(),
+            books,
+        )
+    }
+
+    /// Initialize a new `.libro/` repository with an explicit `FiscalCalendar` and seeded statutory accounts.
+    pub fn init_with_calendar(
+        workspace_root: &Path,
+        entity_name: String,
+        functional_currency: &str,
+        fiscal_calendar: FiscalCalendar,
+        books: Vec<(String, String)>,
+    ) -> Result<Self, StorageError> {
         let dot = Self::dot_dir(workspace_root);
         if dot.exists() {
             return Err(StorageError::RepoAlreadyExists(dot));
         }
 
-        for (_, pack) in &books {
-            libro_rules::JurisdictionPack::load(pack)?;
+        let mut loaded_packs = Vec::with_capacity(books.len());
+        for (book_id, pack_id) in &books {
+            loaded_packs.push((
+                book_id.clone(),
+                libro_rules::JurisdictionPack::load(pack_id)?,
+            ));
         }
+        fs::create_dir_all(dot.join("objects/master"))?;
         fs::create_dir_all(dot.join("objects/batches"))?;
         fs::create_dir_all(dot.join("objects/packs"))?;
         fs::create_dir_all(dot.join("refs/books"))?;
@@ -125,9 +151,10 @@ impl LibroRepo {
 
         let resolved_currency = Currency::resolve(functional_currency)?;
         let config = RepoConfig {
-            version: 1,
+            version: 2,
             entity_name,
             functional_currency: resolved_currency,
+            fiscal_calendar,
             default_book,
             books: book_map,
             local_pubkey_hex: pubkey_hex,
@@ -137,11 +164,23 @@ impl LibroRepo {
         atomic_write(&dot.join("config.cbor"), &config_bytes)?;
 
         let db = index::open_or_create_redb(&dot.join("index/state.redb"))?;
-        Ok(Self {
+        let repo = Self {
             root: dot,
             config,
             db,
-        })
+        };
+
+        let mut seed_events = Vec::new();
+        for (book_id, pack) in &loaded_packs {
+            for acct in pack.seed_account_records(book_id) {
+                seed_events.push(MasterDataEvent::UpsertAccount(acct));
+            }
+            for tax in pack.seed_tax_records(book_id) {
+                seed_events.push(MasterDataEvent::UpsertTaxCode(tax));
+            }
+        }
+        repo.record_master_events(&seed_events)?;
+        Ok(repo)
     }
 
     /// Open an existing `.libro/` repository. Automatically rebuilds `state.redb` if missing.
@@ -207,6 +246,7 @@ impl LibroRepo {
             .map(|(event, entry, seal)| (event, entry, seal))
             .collect();
         index::replace_index(&self.db, &rows)?;
+        self.replay_master_data()?;
         Ok(rows.len())
     }
 
@@ -255,13 +295,13 @@ impl LibroRepo {
 
     /// Close a fiscal period for a book so no new entries can be sealed into it.
     pub fn close_period(&mut self, book_id: &str, period: &str) -> Result<(), StorageError> {
-        libro_core::parse_fiscal_year(period)?;
+        let parsed = FiscalPeriod::parse(period)?;
         let book = self
             .config
             .books
             .get_mut(book_id)
             .ok_or_else(|| StorageError::UnknownBook(book_id.to_string()))?;
-        book.closed_periods.insert(period.to_string());
+        book.closed_periods.insert(parsed.as_canonical_str());
         self.save_config()
     }
 
