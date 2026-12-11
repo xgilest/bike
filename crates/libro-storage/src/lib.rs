@@ -1,8 +1,8 @@
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use libro_core::{
-    DraftRecord, EconomicEvent, GENESIS_HASH, HashHex, JournalEntry, SealRecord, Side, from_cbor,
-    to_canonical_cbor, validate_kernel_entry,
+    Currency, DraftBatch, DraftEntry, EconomicEvent, GENESIS_HASH, HashHex, JournalEntry,
+    SealRecord, Side, from_cbor, to_canonical_cbor, validate_kernel_entry,
 };
 use rand::rngs::OsRng;
 use redb::{Database, ReadableTable, TableDefinition};
@@ -82,7 +82,7 @@ pub struct BookConfig {
 pub struct RepoConfig {
     pub version: u32,
     pub entity_name: String,
-    pub functional_currency: String,
+    pub functional_currency: Currency,
     pub default_book: String,
     pub books: BTreeMap<String, BookConfig>,
     pub local_pubkey_hex: String,
@@ -294,10 +294,11 @@ impl LibroRepo {
             );
         }
 
+        let resolved_currency = Currency::resolve(functional_currency)?;
         let config = RepoConfig {
             version: 1,
             entity_name,
-            functional_currency: functional_currency.to_uppercase(),
+            functional_currency: resolved_currency,
             default_book,
             books: book_map,
             local_pubkey_hex: pubkey_hex,
@@ -373,32 +374,50 @@ impl LibroRepo {
         atomic_write(&self.root.join("config.cbor"), &bytes)
     }
 
-    /// Save a pending draft (Layer 1 — local, unnumbered).
+    /// Save a single pending entry as a 1-entry `DraftBatch` (Layer 1 — mutable, unnumbered).
     pub fn save_draft(
         &self,
         workspace: impl Into<String>,
         event: EconomicEvent,
         entry: JournalEntry,
-    ) -> Result<DraftRecord, StorageError> {
-        let entry_hash = entry.canonical_hash()?;
-        let draft = DraftRecord {
-            draft_id: Uuid::now_v7(),
+    ) -> Result<DraftBatch, StorageError> {
+        self.save_draft_batch(workspace, None, vec![(event, entry)])
+    }
+
+    /// Save a batch of pending entries into a single mutable `.cbor` file (1 `fsync` regardless of batch size).
+    pub fn save_draft_batch(
+        &self,
+        workspace: impl Into<String>,
+        label: Option<String>,
+        items: Vec<(EconomicEvent, JournalEntry)>,
+    ) -> Result<DraftBatch, StorageError> {
+        let mut entries = Vec::with_capacity(items.len());
+        for (event, entry) in items {
+            let entry_hash = entry.canonical_hash()?;
+            entries.push(DraftEntry {
+                entry_id: Uuid::now_v7(),
+                event,
+                entry,
+                entry_hash,
+            });
+        }
+        let batch = DraftBatch {
+            batch_id: Uuid::now_v7(),
             workspace: workspace.into(),
-            event,
-            entry,
-            entry_hash,
+            label,
+            entries,
             created_at: Utc::now().timestamp_nanos_opt().unwrap_or(0),
         };
-        let bytes = to_canonical_cbor(&draft)?;
+        let bytes = to_canonical_cbor(&batch)?;
         let path = self
             .root
             .join("refs/drafts")
-            .join(format!("{}.cbor", draft.draft_id));
+            .join(format!("{}.cbor", batch.batch_id));
         atomic_write(&path, &bytes)?;
-        Ok(draft)
+        Ok(batch)
     }
 
-    pub fn list_drafts(&self) -> Result<Vec<DraftRecord>, StorageError> {
+    pub fn list_drafts(&self) -> Result<Vec<DraftBatch>, StorageError> {
         let dir = self.root.join("refs/drafts");
         let mut drafts = Vec::new();
         if !dir.exists() {
@@ -409,19 +428,19 @@ impl LibroRepo {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("cbor") {
                 let bytes = fs::read(&path)?;
-                let draft: DraftRecord = from_cbor(&bytes)?;
-                drafts.push(draft);
+                let batch: DraftBatch = from_cbor(&bytes)?;
+                drafts.push(batch);
             }
         }
         drafts.sort_by_key(|d| d.created_at);
         Ok(drafts)
     }
 
-    pub fn get_draft(&self, id_prefix: &str) -> Result<DraftRecord, StorageError> {
+    pub fn get_draft(&self, id_prefix: &str) -> Result<DraftBatch, StorageError> {
         let drafts = self.list_drafts()?;
-        let matches: Vec<DraftRecord> = drafts
+        let matches: Vec<DraftBatch> = drafts
             .into_iter()
-            .filter(|d| d.draft_id.to_string().starts_with(id_prefix))
+            .filter(|d| d.batch_id.to_string().starts_with(id_prefix))
             .collect();
         let mut iter = matches.into_iter();
         match (iter.next(), iter.next()) {
@@ -430,11 +449,11 @@ impl LibroRepo {
         }
     }
 
-    pub fn remove_draft(&self, draft_id: Uuid) -> Result<(), StorageError> {
+    pub fn remove_draft(&self, batch_id: Uuid) -> Result<(), StorageError> {
         let path = self
             .root
             .join("refs/drafts")
-            .join(format!("{draft_id}.cbor"));
+            .join(format!("{batch_id}.cbor"));
         if path.exists() {
             fs::remove_file(path)?;
         }
@@ -451,33 +470,34 @@ impl LibroRepo {
         Ok(Some(from_cbor(&bytes)?))
     }
 
-    /// Seal (approve) a single draft into all applicable books (or a single specific book).
+    /// Seal (approve) a single draft batch into all applicable books (or a single specific book).
     pub fn seal_draft(
         &self,
-        draft: &DraftRecord,
+        batch: &DraftBatch,
         target_book: Option<&str>,
     ) -> Result<Vec<SealRecord>, StorageError> {
-        self.seal_drafts(std::slice::from_ref(draft), target_book)
+        self.seal_drafts(std::slice::from_ref(batch), target_book)
     }
 
-    /// Seal (approve) a batch of pending drafts atomically per book.
+    /// Seal (approve) one or more pending draft batches atomically per book.
     /// Writes a single immutable multi-frame `.seg` file, advances `HEAD` once,
     /// and updates the local `redb` index in a single write transaction per book.
     pub fn seal_drafts(
         &self,
-        drafts: &[DraftRecord],
+        batches: &[DraftBatch],
         target_book: Option<&str>,
     ) -> Result<Vec<SealRecord>, StorageError> {
-        if drafts.is_empty() {
+        if batches.is_empty() {
             return Ok(Vec::new());
         }
-        let items: Vec<(EconomicEvent, JournalEntry)> = drafts
+        let items: Vec<(EconomicEvent, JournalEntry)> = batches
             .iter()
-            .map(|d| (d.event.clone(), d.entry.clone()))
+            .flat_map(|b| b.entries.iter())
+            .map(|e| (e.event.clone(), e.entry.clone()))
             .collect();
         let seals = self.seal_batch(&items, target_book)?;
-        for d in drafts {
-            self.remove_draft(d.draft_id)?;
+        for b in batches {
+            self.remove_draft(b.batch_id)?;
         }
         Ok(seals)
     }
@@ -1045,7 +1065,7 @@ impl LibroRepo {
             }
 
             // 2. Verify double-entry kernel invariants
-            let kdiags = validate_kernel_entry(entry, &self.config.functional_currency, None);
+            let kdiags = validate_kernel_entry(entry, &self.config.functional_currency.code, None);
             for d in kdiags {
                 errors.push(format!(
                     "Entry #{}: {} ({})",

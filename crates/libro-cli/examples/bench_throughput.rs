@@ -100,8 +100,8 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
             PostingLine {
                 account_id: "6290001".into(),
                 side: Side::Debit,
-                original_amount: Money::eur(base),
-                functional_amount: Money::eur(base),
+                original_amount: Money::new(base, "EUR", 2),
+                functional_amount: Money::new(base, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: Some("IVA21".into()),
@@ -109,8 +109,8 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
             PostingLine {
                 account_id: "4720000".into(),
                 side: Side::Debit,
-                original_amount: Money::eur(vat),
-                functional_amount: Money::eur(vat),
+                original_amount: Money::new(vat, "EUR", 2),
+                functional_amount: Money::new(vat, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
@@ -118,8 +118,8 @@ fn build_sample(idx: usize) -> Result<(EconomicEvent, JournalEntry)> {
             PostingLine {
                 account_id: "4100001".into(),
                 side: Side::Credit,
-                original_amount: Money::eur(total),
-                functional_amount: Money::eur(total),
+                original_amount: Money::new(total, "EUR", 2),
+                functional_amount: Money::new(total, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,

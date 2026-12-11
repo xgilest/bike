@@ -4,7 +4,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use libro_core::{
-    BookScope, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Severity, Side,
+    BookScope, Currency, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Severity,
+    Side,
 };
 use libro_rules::JurisdictionPack;
 use libro_storage::LibroRepo;
@@ -45,7 +46,7 @@ enum Commands {
         /// Primary accounting standard pack (e.g. es-pgc-2026 or ifrs-core)
         #[arg(long, default_value = "es-pgc-2026")]
         standard: String,
-        /// Functional currency (ISO-4217, e.g. EUR, USD)
+        /// Functional currency (ISO code, name, or unambiguous symbol: e.g. EUR, euro, €, JPY, yen)
         #[arg(long, default_value = "EUR")]
         currency: String,
         /// Additional parallel books as `<book>:<pack>` (e.g. `--book ifrs:ifrs-core`)
@@ -158,11 +159,14 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum EntryAction {
-    /// Propose a new journal entry (from a JSON file or stdin) and validate it immediately
+    /// Propose one entry or a batch of entries (single JSON object, JSON array, or `{label, entries}`)
     Add {
-        /// Path to a JSON file describing the entry (reads from stdin if omitted)
+        /// Path to a JSON file describing the entry or batch (reads from stdin if omitted)
         #[arg(short, long)]
         file: Option<PathBuf>,
+        /// Optional human-readable batch label (e.g. "March 2026 Payroll")
+        #[arg(long)]
+        batch: Option<String>,
     },
 }
 
@@ -175,6 +179,17 @@ enum AdvancedAction {
     },
     /// Rebuild the local redb index from scratch using immutable CBOR segments
     RebuildIndex,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EntryPayload {
+    BatchObject {
+        label: Option<String>,
+        entries: Vec<EntryInput>,
+    },
+    Array(Vec<EntryInput>),
+    Single(EntryInput),
 }
 
 #[derive(Deserialize)]
@@ -275,7 +290,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Entry { action } => match action {
-            EntryAction::Add { file } => {
+            EntryAction::Add { file, batch } => {
                 let repo = LibroRepo::open(&workspace)?;
                 let raw = if let Some(p) = file {
                     fs::read_to_string(&p)
@@ -285,127 +300,129 @@ fn main() -> Result<()> {
                     io::stdin().read_to_string(&mut buf)?;
                     buf
                 };
-                let input: EntryInput =
-                    serde_json::from_str(&raw).context("Invalid entry JSON payload")?;
-                let date = NaiveDate::parse_from_str(&input.date, "%Y-%m-%d")
-                    .context("Invalid date format (expected YYYY-MM-DD)")?;
+                let payload: EntryPayload =
+                    serde_json::from_str(&raw).context("Invalid entry or batch JSON payload")?;
+                let (payload_label, raw_entries) = match payload {
+                    EntryPayload::BatchObject { label, entries } => (label, entries),
+                    EntryPayload::Array(entries) => (None, entries),
+                    EntryPayload::Single(one) => (None, vec![one]),
+                };
+                if raw_entries.is_empty() {
+                    bail!("Entry batch cannot be empty.");
+                }
+                let final_label = batch.or(payload_label);
 
-                let mut evidence = Vec::new();
-                if let Some(h) = input.evidence_hash {
-                    evidence.push(EvidenceRef {
-                        hash: h,
-                        uri: None,
-                        kind: Some("document".into()),
-                    });
+                let mut pairs = Vec::with_capacity(raw_entries.len());
+                for input in raw_entries {
+                    pairs.push(parse_entry_input(input, &repo.config.functional_currency)?);
                 }
 
-                let event = EconomicEvent {
-                    event_id: Uuid::now_v7(),
-                    occurred_at: date,
-                    description: input.description.clone(),
-                    evidence,
-                    counterparty_id: input.counterparty_id,
-                    metadata: BTreeMap::new(),
-                };
+                let draft_batch = repo.save_draft_batch("default", final_label, pairs)?;
+                let packs = load_repo_packs(&repo)?;
+                let mut all_valid = true;
+                let mut entry_reports = Vec::with_capacity(draft_batch.entries.len());
 
-                let mut lines = Vec::with_capacity(input.lines.len());
-                for l in input.lines {
-                    let curr = l
-                        .currency
-                        .unwrap_or_else(|| repo.config.functional_currency.clone());
-                    let orig = match (l.amount.as_deref(), l.amount_minor) {
-                        (Some(dec), None) => Money::parse_decimal(dec, &curr, 2)?,
-                        (None, Some(minor)) => Money::new(minor, &curr, 2),
-                        (Some(_), Some(_)) => {
-                            bail!(
-                                "Line for account '{}' cannot set both 'amount' and 'amount_minor'",
-                                l.account
-                            );
+                for item in &draft_batch.entries {
+                    let mut reports = Vec::new();
+                    for (book_id, pack) in &packs {
+                        if item.entry.book_scope.applies_to(book_id) {
+                            let rep = pack.validate_entry(
+                                &repo,
+                                book_id,
+                                &item.event,
+                                &item.entry,
+                                Some(&format!("draft:{}", item.entry_id)),
+                            )?;
+                            if !rep.valid {
+                                all_valid = false;
+                            }
+                            reports.push(rep);
                         }
-                        (None, None) => {
-                            bail!(
-                                "Line for account '{}' must specify either 'amount' (e.g. \"100.50\") or 'amount_minor'",
-                                l.account
-                            );
-                        }
-                    };
-                    let func = Money::new(
-                        orig.minor_units,
-                        &repo.config.functional_currency,
-                        orig.scale,
-                    );
-                    lines.push(PostingLine {
-                        account_id: l.account,
-                        side: l.side,
-                        original_amount: orig,
-                        functional_amount: func,
-                        fx_rate: None,
-                        dimensions: l.dimensions,
-                        tax_code: l.tax_code,
-                    });
-                }
-
-                let entry = JournalEntry {
-                    event_id: event.event_id,
-                    book_scope: match input.book {
-                        Some(b) => BookScope::Specific(b),
-                        None => BookScope::Common,
-                    },
-                    posting_date: date,
-                    fiscal_period: date.format("%Y-%m").to_string(),
-                    description: input.description,
-                    reverses: None,
-                    lines,
-                };
-
-                let draft = repo.save_draft("default", event, entry)?;
-                let mut reports = Vec::new();
-                for (book_id, cfg) in &repo.config.books {
-                    if draft.entry.book_scope.applies_to(book_id) {
-                        let pack = JurisdictionPack::load(&cfg.pack_id)?;
-                        reports.push(pack.validate_entry(
-                            &repo,
-                            book_id,
-                            &draft.event,
-                            &draft.entry,
-                            Some(&format!("draft:{}", draft.draft_id)),
-                        )?);
                     }
+                    entry_reports.push((item, reports));
                 }
 
-                let all_valid = reports.iter().all(|r| r.valid);
                 if cli.json {
+                    let results: Vec<_> = entry_reports
+                        .iter()
+                        .map(|(item, reps)| {
+                            json!({
+                                "entry_id": item.entry_id,
+                                "description": item.entry.description,
+                                "valid": reps.iter().all(|r| r.valid),
+                                "validations": reps
+                            })
+                        })
+                        .collect();
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "draft_id": draft.draft_id,
+                            "batch_id": draft_batch.batch_id,
+                            "label": draft_batch.label,
+                            "count": draft_batch.entries.len(),
                             "valid": all_valid,
-                            "validations": reports
+                            "entries": results
                         }))?
                     );
                 } else {
-                    let short_id = &draft.draft_id.to_string()[..8];
-                    println!("Draft recorded [{short_id}] — {}", draft.entry.description);
-                    for r in &reports {
-                        let status = if r.valid { "OK" } else { "ERROR" };
-                        println!(
-                            "  Book '{}' ({}): {status} ({} µs)",
-                            r.book, r.pack, r.duration_us
-                        );
-                        for d in &r.diagnostics {
-                            let tag = match d.severity {
-                                Severity::Error => "ERROR",
-                                Severity::Warning => "WARN",
-                                Severity::Info => "INFO",
-                            };
-                            println!("    [{tag} {}] {}", d.rule_id, d.message);
-                            if let Some(hint) = &d.hint {
-                                println!("      Hint: {hint}");
+                    let short_id = &draft_batch.batch_id.to_string()[..8];
+                    let title = draft_batch.label.as_deref().unwrap_or_else(|| {
+                        draft_batch
+                            .entries
+                            .first()
+                            .map_or("Batch", |e| e.entry.description.as_str())
+                    });
+                    println!(
+                        "Draft batch recorded [{short_id}] — {title} ({} {})",
+                        draft_batch.entries.len(),
+                        if draft_batch.entries.len() == 1 {
+                            "entry"
+                        } else {
+                            "entries"
+                        }
+                    );
+                    let mut error_entries = 0usize;
+                    let mut total_us = 0u128;
+                    for (item, reps) in &entry_reports {
+                        let entry_ok = reps.iter().all(|r| r.valid);
+                        if !entry_ok {
+                            error_entries += 1;
+                        }
+                        for r in reps {
+                            total_us += r.duration_us;
+                            if !r.valid
+                                || !r.diagnostics.is_empty()
+                                || draft_batch.entries.len() == 1
+                            {
+                                let status = if r.valid { "OK" } else { "ERROR" };
+                                println!(
+                                    "  [{}] Book '{}' ({}): {status} ({} µs)",
+                                    item.entry.description, r.book, r.pack, r.duration_us
+                                );
+                                for d in &r.diagnostics {
+                                    let tag = match d.severity {
+                                        Severity::Error => "ERROR",
+                                        Severity::Warning => "WARN",
+                                        Severity::Info => "INFO",
+                                    };
+                                    println!("    [{tag} {}] {}", d.rule_id, d.message);
+                                    if let Some(hint) = &d.hint {
+                                        println!("      Hint: {hint}");
+                                    }
+                                }
                             }
                         }
                     }
                     if all_valid {
-                        println!("Ready to approve with: libro approve {short_id}");
+                        println!(
+                            "All {} entries valid ({total_us} µs total). Ready to approve with: libro approve {short_id}",
+                            draft_batch.entries.len()
+                        );
+                    } else {
+                        println!(
+                            "{error_entries} of {} entries have regulatory errors.",
+                            draft_batch.entries.len()
+                        );
                     }
                 }
             }
@@ -413,24 +430,36 @@ fn main() -> Result<()> {
 
         Commands::Pending => {
             let repo = LibroRepo::open(&workspace)?;
-            let drafts = repo.list_drafts()?;
+            let batches = repo.list_drafts()?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&drafts)?);
-            } else if drafts.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&batches)?);
+            } else if batches.is_empty() {
                 println!("No pending entries awaiting approval.");
             } else {
-                println!("Pending entries ({}):", drafts.len());
-                for d in drafts {
-                    let short = &d.draft_id.to_string()[..8];
-                    let scope = match &d.entry.book_scope {
-                        BookScope::Common => "all books".to_string(),
-                        BookScope::Specific(b) => format!("book {b}"),
-                    };
+                let total_entries: usize = batches.iter().map(|b| b.entries.len()).sum();
+                println!(
+                    "Pending batches ({}, {total_entries} total entries):",
+                    batches.len()
+                );
+                for b in batches {
+                    let short = &b.batch_id.to_string()[..8];
+                    let title = b.label.as_deref().unwrap_or_else(|| {
+                        b.entries
+                            .first()
+                            .map_or("Untitled batch", |e| e.entry.description.as_str())
+                    });
+                    let date = b
+                        .entries
+                        .first()
+                        .map_or_else(|| "-".to_string(), |e| e.entry.posting_date.to_string());
                     println!(
-                        "  [{short}] {} | {} | {scope} ({} lines)",
-                        d.entry.posting_date,
-                        d.entry.description,
-                        d.entry.lines.len()
+                        "  [{short}] {date} | {title} ({} {})",
+                        b.entries.len(),
+                        if b.entries.len() == 1 {
+                            "entry"
+                        } else {
+                            "entries"
+                        }
                     );
                 }
             }
@@ -438,34 +467,52 @@ fn main() -> Result<()> {
 
         Commands::Check => {
             let repo = LibroRepo::open(&workspace)?;
-            let drafts = repo.list_drafts()?;
+            let batches = repo.list_drafts()?;
+            let packs = load_repo_packs(&repo)?;
             let mut out = Vec::new();
             let mut any_error = false;
+            let mut total_entries = 0usize;
             let mut detailed = Vec::new();
-            for d in &drafts {
-                let mut reports = Vec::new();
-                for (book_id, cfg) in &repo.config.books {
-                    if d.entry.book_scope.applies_to(book_id) {
-                        let pack = JurisdictionPack::load(&cfg.pack_id)?;
-                        let rep = pack.validate_entry(
-                            &repo,
-                            book_id,
-                            &d.event,
-                            &d.entry,
-                            Some(&format!("draft:{}", d.draft_id)),
-                        )?;
-                        if !rep.valid {
-                            any_error = true;
+
+            for b in &batches {
+                let mut batch_entry_results = Vec::new();
+                for item in &b.entries {
+                    total_entries += 1;
+                    let mut reports = Vec::new();
+                    for (book_id, pack) in &packs {
+                        if item.entry.book_scope.applies_to(book_id) {
+                            let rep = pack.validate_entry(
+                                &repo,
+                                book_id,
+                                &item.event,
+                                &item.entry,
+                                Some(&format!("draft:{}", item.entry_id)),
+                            )?;
+                            if !rep.valid {
+                                any_error = true;
+                            }
+                            reports.push(rep);
                         }
-                        reports.push(rep);
                     }
+                    batch_entry_results.push((item, reports));
                 }
+                let entries_json: Vec<_> = batch_entry_results
+                    .iter()
+                    .map(|(item, reps)| {
+                        json!({
+                            "entry_id": item.entry_id,
+                            "description": item.entry.description,
+                            "validations": reps
+                        })
+                    })
+                    .collect();
                 out.push(json!({
-                    "draft_id": d.draft_id,
-                    "description": d.entry.description,
-                    "validations": reports
+                    "batch_id": b.batch_id,
+                    "label": b.label,
+                    "count": b.entries.len(),
+                    "entries": entries_json
                 }));
-                detailed.push((d, reports));
+                detailed.push((b, batch_entry_results));
             }
 
             if cli.json {
@@ -473,38 +520,48 @@ fn main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "valid": !any_error,
-                        "checked": drafts.len(),
+                        "checked_batches": batches.len(),
+                        "checked_entries": total_entries,
                         "results": out
                     }))?
                 );
-            } else if drafts.is_empty() {
+            } else if batches.is_empty() {
                 println!("No pending entries to validate.");
             } else {
-                for (d, reports) in &detailed {
-                    let short_id = &d.draft_id.to_string()[..8];
-                    println!("Draft [{short_id}] — {}", d.entry.description);
-                    for r in reports {
-                        let status = if r.valid { "OK" } else { "ERROR" };
-                        println!(
-                            "  Book '{}' ({}): {status} ({} µs)",
-                            r.book, r.pack, r.duration_us
-                        );
-                        for diag in &r.diagnostics {
-                            let tag = match diag.severity {
-                                Severity::Error => "ERROR",
-                                Severity::Warning => "WARN",
-                                Severity::Info => "INFO",
-                            };
-                            println!("    [{tag} {}] {}", diag.rule_id, diag.message);
-                            if let Some(hint) = &diag.hint {
-                                println!("      Hint: {hint}");
+                for (b, entry_results) in &detailed {
+                    let short_id = &b.batch_id.to_string()[..8];
+                    let title = b.label.as_deref().unwrap_or_else(|| {
+                        b.entries
+                            .first()
+                            .map_or("Batch", |e| e.entry.description.as_str())
+                    });
+                    println!("Batch [{short_id}] — {title} ({} entries)", b.entries.len());
+                    for (item, reps) in entry_results {
+                        for r in reps {
+                            if !r.valid || !r.diagnostics.is_empty() || b.entries.len() == 1 {
+                                let status = if r.valid { "OK" } else { "ERROR" };
+                                println!(
+                                    "  [{}] Book '{}' ({}): {status} ({} µs)",
+                                    item.entry.description, r.book, r.pack, r.duration_us
+                                );
+                                for diag in &r.diagnostics {
+                                    let tag = match diag.severity {
+                                        Severity::Error => "ERROR",
+                                        Severity::Warning => "WARN",
+                                        Severity::Info => "INFO",
+                                    };
+                                    println!("    [{tag} {}] {}", diag.rule_id, diag.message);
+                                    if let Some(hint) = &diag.hint {
+                                        println!("      Hint: {hint}");
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 println!(
-                    "Validated {} pending entries: {}",
-                    drafts.len(),
+                    "Validated {total_entries} pending entries across {} batches: {}",
+                    batches.len(),
                     if any_error {
                         "REGULATORY ERRORS FOUND"
                     } else {
@@ -519,18 +576,18 @@ fn main() -> Result<()> {
 
         Commands::Discard { id, all } => {
             let repo = LibroRepo::open(&workspace)?;
-            let drafts = if all {
+            let batches = if all {
                 repo.list_drafts()?
             } else if let Some(prefix) = id {
                 vec![repo.get_draft(&prefix)?]
             } else {
-                bail!("Specify a draft ID (`libro discard <id>`) or pass `--all`.");
+                bail!("Specify a batch ID (`libro discard <id>`) or pass `--all`.");
             };
 
             let mut discarded_ids = Vec::new();
-            for d in drafts {
-                repo.remove_draft(d.draft_id)?;
-                discarded_ids.push(d.draft_id);
+            for b in batches {
+                repo.remove_draft(b.batch_id)?;
+                discarded_ids.push(b.batch_id);
             }
 
             if cli.json {
@@ -542,51 +599,54 @@ fn main() -> Result<()> {
                 println!("No pending drafts to discard.");
             } else {
                 for id in discarded_ids {
-                    println!("Discarded draft [{}].", &id.to_string()[..8]);
+                    println!("Discarded draft batch [{}].", &id.to_string()[..8]);
                 }
             }
         }
 
         Commands::Approve { id, all, book } => {
             let repo = LibroRepo::open(&workspace)?;
-            let drafts = if all {
+            let batches = if all {
                 repo.list_drafts()?
             } else if let Some(prefix) = id {
                 vec![repo.get_draft(&prefix)?]
             } else {
-                bail!("Specify a draft ID (`libro approve <id>`) or pass `--all`.");
+                bail!("Specify a batch ID (`libro approve <id>`) or pass `--all`.");
             };
 
-            for d in &drafts {
-                for (book_id, cfg) in &repo.config.books {
-                    if let Some(target) = book.as_deref()
-                        && target != book_id
-                    {
-                        continue;
-                    }
-                    if d.entry.book_scope.applies_to(book_id) {
-                        let pack = JurisdictionPack::load(&cfg.pack_id)?;
-                        let rep = pack.validate_entry(
-                            &repo,
-                            book_id,
-                            &d.event,
-                            &d.entry,
-                            Some(&format!("draft:{}", d.draft_id)),
-                        )?;
-                        if !rep.valid {
-                            bail!(
-                                "Draft {} failed validation for book '{book_id}'. Run `libro check` for details.",
-                                &d.draft_id.to_string()[..8]
-                            );
+            let packs = load_repo_packs(&repo)?;
+            for b in &batches {
+                for item in &b.entries {
+                    for (book_id, pack) in &packs {
+                        if let Some(target) = book.as_deref()
+                            && target != book_id
+                        {
+                            continue;
+                        }
+                        if item.entry.book_scope.applies_to(book_id) {
+                            let rep = pack.validate_entry(
+                                &repo,
+                                book_id,
+                                &item.event,
+                                &item.entry,
+                                Some(&format!("draft:{}", item.entry_id)),
+                            )?;
+                            if !rep.valid {
+                                bail!(
+                                    "Batch {} entry '{}' failed validation for book '{book_id}'. Run `libro check` for details.",
+                                    &b.batch_id.to_string()[..8],
+                                    item.entry.description
+                                );
+                            }
                         }
                     }
                 }
             }
-            let all_seals = repo.seal_drafts(&drafts, book.as_deref())?;
+            let all_seals = repo.seal_drafts(&batches, book.as_deref())?;
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&all_seals)?);
-            } else {
+            } else if all_seals.len() <= 10 {
                 for s in &all_seals {
                     println!(
                         "Posted entry #{} in '{}' ({}) — hash {}...",
@@ -594,6 +654,25 @@ fn main() -> Result<()> {
                         s.book_id,
                         s.fiscal_year,
                         &s.chain_hash[..12]
+                    );
+                }
+            } else {
+                let mut by_book: BTreeMap<&str, (u64, u64, usize, &str)> = BTreeMap::new();
+                for s in &all_seals {
+                    let slot = by_book.entry(s.book_id.as_str()).or_insert((
+                        s.seq_no,
+                        s.seq_no,
+                        0,
+                        s.chain_hash.as_str(),
+                    ));
+                    slot.1 = s.seq_no;
+                    slot.2 += 1;
+                    slot.3 = s.chain_hash.as_str();
+                }
+                for (book_id, (first, last, count, head_hash)) in by_book {
+                    println!(
+                        "Posted {count} entries (#{first}..#{last}) in '{book_id}' — HEAD {}...",
+                        &head_hash[..12]
                     );
                 }
             }
@@ -643,9 +722,9 @@ fn main() -> Result<()> {
                 for r in &rows {
                     sum_d += r.debit;
                     sum_c += r.credit;
-                    let d = Money::new(r.debit, &repo.config.functional_currency, 2);
-                    let c = Money::new(r.credit, &repo.config.functional_currency, 2);
-                    let n = Money::new(r.net, &repo.config.functional_currency, 2);
+                    let d = Money::from_minor(r.debit, &repo.config.functional_currency);
+                    let c = Money::from_minor(r.credit, &repo.config.functional_currency);
+                    let n = Money::from_minor(r.net, &repo.config.functional_currency);
                     println!(
                         "{:<12} {:>14} {:>14} {:>14}",
                         r.account_id,
@@ -654,8 +733,8 @@ fn main() -> Result<()> {
                         n.format_decimal()
                     );
                 }
-                let td = Money::new(sum_d, &repo.config.functional_currency, 2);
-                let tc = Money::new(sum_c, &repo.config.functional_currency, 2);
+                let td = Money::from_minor(sum_d, &repo.config.functional_currency);
+                let tc = Money::from_minor(sum_c, &repo.config.functional_currency);
                 println!(
                     "{:<12} {:>14} {:>14}",
                     "TOTAL",
@@ -685,7 +764,7 @@ fn main() -> Result<()> {
                             "description": entry.description,
                             "side": line.side,
                             "amount": line.functional_amount.format_decimal(),
-                            "running_balance": Money::new(running, &repo.config.functional_currency, 2).format_decimal()
+                            "running_balance": Money::from_minor(running, &repo.config.functional_currency).format_decimal()
                         }));
                     }
                 }
@@ -815,4 +894,87 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn load_repo_packs(repo: &LibroRepo) -> Result<Vec<(String, JurisdictionPack)>> {
+    let mut packs = Vec::with_capacity(repo.config.books.len());
+    for (book_id, cfg) in &repo.config.books {
+        packs.push((book_id.clone(), JurisdictionPack::load(&cfg.pack_id)?));
+    }
+    Ok(packs)
+}
+
+fn parse_entry_input(
+    input: EntryInput,
+    functional_currency: &Currency,
+) -> Result<(EconomicEvent, JournalEntry)> {
+    let date = NaiveDate::parse_from_str(&input.date, "%Y-%m-%d")
+        .context("Invalid date format (expected YYYY-MM-DD)")?;
+
+    let mut evidence = Vec::new();
+    if let Some(h) = input.evidence_hash {
+        evidence.push(EvidenceRef {
+            hash: h,
+            uri: None,
+            kind: Some("document".into()),
+        });
+    }
+
+    let event = EconomicEvent {
+        event_id: Uuid::now_v7(),
+        occurred_at: date,
+        description: input.description.clone(),
+        evidence,
+        counterparty_id: input.counterparty_id,
+        metadata: BTreeMap::new(),
+    };
+
+    let mut lines = Vec::with_capacity(input.lines.len());
+    for l in input.lines {
+        let line_currency = match l.currency.as_deref() {
+            Some(c) => Currency::resolve(c)?,
+            None => functional_currency.clone(),
+        };
+        let orig = match (l.amount.as_deref(), l.amount_minor) {
+            (Some(dec), None) => Money::from_decimal(dec, &line_currency)?,
+            (None, Some(minor)) => Money::from_minor(minor, &line_currency),
+            (Some(_), Some(_)) => {
+                bail!(
+                    "Line for account '{}' cannot set both 'amount' and 'amount_minor'",
+                    l.account
+                );
+            }
+            (None, None) => {
+                bail!(
+                    "Line for account '{}' must specify either 'amount' (e.g. \"100.50\") or 'amount_minor'",
+                    l.account
+                );
+            }
+        };
+        let func = Money::from_minor(orig.minor_units, functional_currency);
+        lines.push(PostingLine {
+            account_id: l.account,
+            side: l.side,
+            original_amount: orig,
+            functional_amount: func,
+            fx_rate: None,
+            dimensions: l.dimensions,
+            tax_code: l.tax_code,
+        });
+    }
+
+    let entry = JournalEntry {
+        event_id: event.event_id,
+        book_scope: match input.book {
+            Some(b) => BookScope::Specific(b),
+            None => BookScope::Common,
+        },
+        posting_date: date,
+        fiscal_period: date.format("%Y-%m").to_string(),
+        description: input.description,
+        reverses: None,
+        lines,
+    };
+
+    Ok((event, entry))
 }

@@ -179,7 +179,7 @@ impl JurisdictionPack {
     ) -> Result<ValidationReport, RuleError> {
         let started = Instant::now();
         let mut diagnostics =
-            validate_kernel_entry(entry, &repo.config.functional_currency, entry_ref);
+            validate_kernel_entry(entry, &repo.config.functional_currency.code, entry_ref);
 
         // 1. Validate Chart of Accounts prefixes
         for (idx, line) in entry.lines.iter().enumerate() {

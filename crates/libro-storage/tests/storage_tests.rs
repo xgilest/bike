@@ -51,8 +51,8 @@ fn seal_audit_and_rebuild_index_end_to_end() {
             PostingLine {
                 account_id: "6290000".into(),
                 side: Side::Debit,
-                original_amount: Money::eur(10_000),
-                functional_amount: Money::eur(10_000),
+                original_amount: Money::new(10_000, "EUR", 2),
+                functional_amount: Money::new(10_000, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: Some("IVA21".into()),
@@ -60,8 +60,8 @@ fn seal_audit_and_rebuild_index_end_to_end() {
             PostingLine {
                 account_id: "4720000".into(),
                 side: Side::Debit,
-                original_amount: Money::eur(2_100),
-                functional_amount: Money::eur(2_100),
+                original_amount: Money::new(2_100, "EUR", 2),
+                functional_amount: Money::new(2_100, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
@@ -69,8 +69,8 @@ fn seal_audit_and_rebuild_index_end_to_end() {
             PostingLine {
                 account_id: "4100000".into(),
                 side: Side::Credit,
-                original_amount: Money::eur(12_100),
-                functional_amount: Money::eur(12_100),
+                original_amount: Money::new(12_100, "EUR", 2),
+                functional_amount: Money::new(12_100, "EUR", 2),
                 fx_rate: None,
                 dimensions: BTreeMap::new(),
                 tax_code: None,
@@ -136,8 +136,8 @@ fn seal_batch_chains_and_audits_cleanly() {
                 PostingLine {
                     account_id: "6290001".into(),
                     side: Side::Debit,
-                    original_amount: Money::eur(10_000),
-                    functional_amount: Money::eur(10_000),
+                    original_amount: Money::new(10_000, "EUR", 2),
+                    functional_amount: Money::new(10_000, "EUR", 2),
                     fx_rate: None,
                     dimensions: BTreeMap::new(),
                     tax_code: Some("IVA21".into()),
@@ -145,8 +145,8 @@ fn seal_batch_chains_and_audits_cleanly() {
                 PostingLine {
                     account_id: "4720000".into(),
                     side: Side::Debit,
-                    original_amount: Money::eur(2_100),
-                    functional_amount: Money::eur(2_100),
+                    original_amount: Money::new(2_100, "EUR", 2),
+                    functional_amount: Money::new(2_100, "EUR", 2),
                     fx_rate: None,
                     dimensions: BTreeMap::new(),
                     tax_code: None,
@@ -154,8 +154,8 @@ fn seal_batch_chains_and_audits_cleanly() {
                 PostingLine {
                     account_id: "4100001".into(),
                     side: Side::Credit,
-                    original_amount: Money::eur(12_100),
-                    functional_amount: Money::eur(12_100),
+                    original_amount: Money::new(12_100, "EUR", 2),
+                    functional_amount: Money::new(12_100, "EUR", 2),
                     fx_rate: None,
                     dimensions: BTreeMap::new(),
                     tax_code: None,
@@ -165,10 +165,17 @@ fn seal_batch_chains_and_audits_cleanly() {
         batch.push((event, entry));
     }
 
-    let seals = repo.seal_batch(&batch, Some("pgc-es")).unwrap();
+    let draft_batch = repo
+        .save_draft_batch("payroll", Some("March 2026 Payroll".into()), batch)
+        .unwrap();
+    assert_eq!(draft_batch.entries.len(), 50);
+    assert_eq!(repo.list_drafts().unwrap().len(), 1);
+
+    let seals = repo.seal_draft(&draft_batch, Some("pgc-es")).unwrap();
     assert_eq!(seals.len(), 50);
     assert_eq!(seals[0].seq_no, 1);
     assert_eq!(seals[49].seq_no, 50);
+    assert_eq!(repo.list_drafts().unwrap(), []);
 
     let audit = repo.audit_book("pgc-es").unwrap();
     assert!(audit.valid, "errors: {:?}", audit.errors);
