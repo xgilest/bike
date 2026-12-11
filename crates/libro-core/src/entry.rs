@@ -1,4 +1,5 @@
 use crate::cbor::hash_cbor;
+use crate::currency::Currency;
 use crate::money::{FixedRate, Money};
 use crate::{CoreError, HashHex};
 use chrono::NaiveDate;
@@ -290,6 +291,87 @@ pub fn validate_kernel_entry(
             }
         } else {
             expected_scale = Some(line.functional_amount.scale);
+        }
+
+        if line.original_amount.currency != line.functional_amount.currency {
+            if let Some(rate) = &line.fx_rate {
+                let target_curr = Currency {
+                    code: line.functional_amount.currency.clone(),
+                    scale: line.functional_amount.scale,
+                    symbol: String::new(),
+                };
+                match line.original_amount.convert_to(&target_curr, rate) {
+                    Ok(expected) if expected != line.functional_amount => {
+                        diags.push(Diagnostic {
+                            rule_id: "KERNEL-010".into(),
+                            severity: Severity::Error,
+                            entry_ref: eref.clone(),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: format!(
+                                "FX conversion mismatch: {} * ({}/{}) = {}, but functional_amount is {}.",
+                                line.original_amount,
+                                rate.numerator,
+                                rate.denominator,
+                                expected,
+                                line.functional_amount
+                            ),
+                            hint: Some(format!(
+                                "Set functional_amount to {} or adjust fx_rate.",
+                                expected.format_decimal()
+                            )),
+                        });
+                    }
+                    Err(_) => {
+                        diags.push(Diagnostic {
+                            rule_id: "KERNEL-010".into(),
+                            severity: Severity::Error,
+                            entry_ref: eref.clone(),
+                            line_index: Some(idx),
+                            account: Some(line.account_id.clone()),
+                            message: "Invalid exchange rate on foreign-currency posting line."
+                                .into(),
+                            hint: Some(
+                                "Provide a strictly positive numerator and denominator in fx_rate."
+                                    .into(),
+                            ),
+                        });
+                    }
+                    Ok(_) => {}
+                }
+            } else {
+                diags.push(Diagnostic {
+                    rule_id: "KERNEL-009".into(),
+                    severity: Severity::Error,
+                    entry_ref: eref.clone(),
+                    line_index: Some(idx),
+                    account: Some(line.account_id.clone()),
+                    message: format!(
+                        "Foreign-currency line ({} -> {}) requires an explicit fx_rate.",
+                        line.original_amount.currency, line.functional_amount.currency
+                    ),
+                    hint: Some(
+                        "Attach fx_rate (e.g. \"0.92\" or {numerator, denominator}) to the line."
+                            .into(),
+                    ),
+                });
+            }
+        } else if line.original_amount != line.functional_amount {
+            diags.push(Diagnostic {
+                rule_id: "KERNEL-011".into(),
+                severity: Severity::Error,
+                entry_ref: eref.clone(),
+                line_index: Some(idx),
+                account: Some(line.account_id.clone()),
+                message: format!(
+                    "Same-currency line has mismatched original_amount ({}) and functional_amount ({}).",
+                    line.original_amount, line.functional_amount
+                ),
+                hint: Some(
+                    "Ensure original_amount and functional_amount match when currencies are identical."
+                        .into(),
+                ),
+            });
         }
 
         let updated = match line.side {

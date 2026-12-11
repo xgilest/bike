@@ -284,3 +284,57 @@ pub struct FixedRate {
     pub denominator: i128,
     pub source: Option<String>,
 }
+
+impl FixedRate {
+    /// Parses a positive base-10 decimal string (e.g. `"0.92"`, `"150.25"`, `"1.0845"`)
+    /// into an exact rational `FixedRate` without ever touching floating-point math.
+    pub fn parse_decimal(raw: &str, source: Option<String>) -> Result<Self, CoreError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(CoreError::InvalidExchangeRate);
+        }
+        let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let mut parts = unsigned.split('.');
+        let whole_str = parts.next().unwrap_or("");
+        let frac_str = parts.next();
+        if parts.next().is_some() {
+            return Err(CoreError::InvalidExchangeRate);
+        }
+        let frac = frac_str.unwrap_or("");
+        if (whole_str.is_empty() && frac.is_empty())
+            || !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || frac.len() > 18
+        {
+            return Err(CoreError::InvalidExchangeRate);
+        }
+
+        let denominator = 10i128
+            .checked_pow(frac.len() as u32)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let whole: i128 = if whole_str.is_empty() {
+            0
+        } else {
+            whole_str
+                .parse()
+                .map_err(|_| CoreError::InvalidExchangeRate)?
+        };
+        let frac_val: i128 = if frac.is_empty() {
+            0
+        } else {
+            frac.parse().map_err(|_| CoreError::InvalidExchangeRate)?
+        };
+        let numerator = whole
+            .checked_mul(denominator)
+            .and_then(|v| v.checked_add(frac_val))
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        if numerator <= 0 {
+            return Err(CoreError::InvalidExchangeRate);
+        }
+        Ok(Self {
+            numerator,
+            denominator,
+            source,
+        })
+    }
+}

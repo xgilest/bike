@@ -1,7 +1,8 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use libro_core::{
-    BookScope, Currency, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Side,
+    BookScope, Currency, EconomicEvent, EvidenceRef, FixedRate, JournalEntry, Money, PostingLine,
+    Side,
 };
 use libro_rules::JurisdictionPack;
 use libro_storage::LibroRepo;
@@ -531,12 +532,16 @@ fn parse_mcp_entry(
             Some("credit") => Side::Credit,
             _ => anyhow::bail!("line 'side' must be 'debit' or 'credit'"),
         };
-        let money = match (
+        let line_currency = match l.get("currency").and_then(Value::as_str) {
+            Some(c) => Currency::resolve(c)?,
+            None => functional_currency.clone(),
+        };
+        let orig = match (
             l.get("amount").and_then(Value::as_str),
             l.get("amount_minor").and_then(Value::as_i64),
         ) {
-            (Some(dec), None) => Money::from_decimal(dec, functional_currency)?,
-            (None, Some(minor)) => Money::from_minor(i128::from(minor), functional_currency),
+            (Some(dec), None) => Money::from_decimal(dec, &line_currency)?,
+            (None, Some(minor)) => Money::from_minor(i128::from(minor), &line_currency),
             (Some(_), Some(_)) => {
                 anyhow::bail!("line cannot set both 'amount' and 'amount_minor'")
             }
@@ -544,12 +549,23 @@ fn parse_mcp_entry(
                 anyhow::bail!("line must specify either 'amount' or 'amount_minor'")
             }
         };
+        let fx_rate = match l.get("fx_rate").and_then(Value::as_str) {
+            Some(r) => Some(FixedRate::parse_decimal(r, None)?),
+            None => None,
+        };
+        let func = if line_currency.code == functional_currency.code {
+            Money::from_minor(orig.minor_units, functional_currency)
+        } else if let Some(rate) = &fx_rate {
+            orig.convert_to(functional_currency, rate)?
+        } else {
+            Money::from_minor(orig.minor_units, functional_currency)
+        };
         lines.push(PostingLine {
             account_id: acct.to_string(),
             side,
-            original_amount: money.clone(),
-            functional_amount: money,
-            fx_rate: None,
+            original_amount: orig,
+            functional_amount: func,
+            fx_rate,
             dimensions: BTreeMap::new(),
             tax_code: l
                 .get("tax_code")

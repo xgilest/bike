@@ -73,3 +73,23 @@ fn reversal_swaps_sides_and_links_hash() {
     assert_eq!(rev.lines[1].side, Side::Debit);
     assert_eq!(validate_kernel_entry(&rev, "JPY", None), []);
 }
+
+#[test]
+fn foreign_currency_line_requires_valid_fx_rate_and_exact_conversion() {
+    use libro_core::FixedRate;
+
+    let mut entry = sample_entry(9_200, 9_200, "EUR", 2);
+    // Line 0 is 100.00 USD converted to 92.00 EUR, but missing fx_rate -> KERNEL-009
+    entry.lines[0].original_amount = Money::new(10_000, "USD", 2);
+    let diags_missing = validate_kernel_entry(&entry, "EUR", None);
+    assert!(diags_missing.iter().any(|d| d.rule_id == "KERNEL-009"));
+
+    // Wrong fx_rate (0.90 instead of 0.92) -> KERNEL-010
+    entry.lines[0].fx_rate = Some(FixedRate::parse_decimal("0.90", Some("ECB".into())).unwrap());
+    let diags_wrong = validate_kernel_entry(&entry, "EUR", None);
+    assert!(diags_wrong.iter().any(|d| d.rule_id == "KERNEL-010"));
+
+    // Exact fx_rate (0.92) -> passes cleanly!
+    entry.lines[0].fx_rate = Some(FixedRate::parse_decimal("0.92", Some("ECB".into())).unwrap());
+    assert_eq!(validate_kernel_entry(&entry, "EUR", None), []);
+}

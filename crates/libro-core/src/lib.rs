@@ -1,5 +1,6 @@
 pub mod cbor;
 pub mod currency;
+mod currency_data;
 pub mod entry;
 pub mod money;
 pub mod seal;

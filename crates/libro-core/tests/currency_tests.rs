@@ -68,3 +68,31 @@ fn convert_to_performs_exact_cross_scale_bankers_rounding() {
     let in_kwd = ten_usd.convert_to(&kwd, &rate_usd_kwd).unwrap();
     assert_eq!(in_kwd, Money::from_decimal("3.075", &kwd).unwrap());
 }
+
+#[test]
+fn iso_2026_registry_is_complete_unique_and_consistent() {
+    let all = Currency::all_iso();
+    assert_eq!(all.len(), 178);
+
+    // Every code must be unique and resolve back to itself
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &all {
+        assert!(seen.insert(c.code.clone()), "duplicate code {}", c.code);
+        assert_eq!(Currency::resolve(&c.code).unwrap(), *c);
+        assert!(!c.symbol.is_empty(), "empty symbol for {}", c.code);
+    }
+
+    // Verify 2026 ISO-4217 additions, 4-decimal funds, and precious metals
+    assert_eq!(Currency::resolve("XCG").unwrap().scale, 2);
+    assert_eq!(Currency::resolve("caribbean guilder").unwrap().code, "XCG");
+    assert_eq!(Currency::resolve("ZWG").unwrap().symbol, "ZiG");
+    assert_eq!(Currency::resolve("zimbabwe gold").unwrap().code, "ZWG");
+    assert_eq!(Currency::resolve("XAD").unwrap().scale, 2);
+    assert_eq!(Currency::resolve("CLF").unwrap().scale, 4);
+    assert_eq!(Currency::resolve("UYW").unwrap().scale, 4);
+    assert_eq!(Currency::resolve("XAU").unwrap().scale, 0);
+    assert_eq!(Currency::resolve("gold").unwrap().code, "XAU");
+    assert_eq!(Currency::resolve("₴").unwrap().code, "UAH");
+    assert_eq!(Currency::resolve("₦").unwrap().code, "NGN");
+    assert_eq!(Currency::resolve("₾").unwrap().code, "GEL");
+}
