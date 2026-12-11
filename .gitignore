@@ -1,0 +1,5 @@
+/target
+.libro/
+.DS_Store
+*.swp
+*.swo

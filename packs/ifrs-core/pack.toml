@@ -1,0 +1,101 @@
+id = "ifrs-core"
+name = "IFRS Foundation Core Standard"
+version = "1.0.0"
+jurisdiction = "INTL"
+default_currency = "EUR"
+
+[[accounts]]
+code = "1000"
+name = "Cash and Cash Equivalents"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "1200"
+name = "Trade Receivables"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "1600"
+name = "Right-of-Use Assets (IFRS 16)"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "2000"
+name = "Trade Payables"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "2500"
+name = "Lease Liabilities (IFRS 16)"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "3000"
+name = "Share Capital & Retained Earnings"
+kind = "equity"
+normal_side = "credit"
+
+[[accounts]]
+code = "4000"
+name = "Revenue (IFRS 15)"
+kind = "revenue"
+normal_side = "credit"
+
+[[accounts]]
+code = "5000"
+name = "Operating Expenses"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "629"
+name = "Shared Operating Services (Common Mapping)"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "472"
+name = "Input VAT Receivable"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "410"
+name = "Service Creditors"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "572"
+name = "Bank Accounts"
+kind = "asset"
+normal_side = "debit"
+
+[[rules]]
+id = "IFRS-001"
+severity = "error"
+description = "IFRS 16: Right-of-Use Asset (1600) recognition requires matching Lease Liability (2500) or Cash (1000)"
+when = "has_account_prefix('1600') && !is_reversal()"
+assert = "has_account_prefix('2500') || has_account_prefix('1000')"
+hint = "Under IFRS 16, pair Right-of-Use Asset (1600) with Lease Liability (2500) or Cash (1000)."
+
+[[rules]]
+id = "IFRS-002"
+severity = "error"
+description = "Duplicate supporting evidence hash detected in IFRS book"
+when = "evidence_present() && !is_reversal()"
+assert = "!has_duplicate_evidence()"
+hint = "This evidence hash is already sealed in the IFRS ledger. Use `libro reverse` for adjustments."
+
+[[rules]]
+id = "IFRS-003"
+severity = "error"
+description = "Cannot post into a closed reporting period"
+when = "true"
+assert = "!is_period_closed()"
+hint = "The reporting period is closed."

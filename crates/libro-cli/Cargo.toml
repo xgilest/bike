@@ -1,0 +1,23 @@
+[package]
+name = "libro-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "libro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+libro-core = { path = "../libro-core" }
+libro-rules = { path = "../libro-rules" }
+libro-storage = { path = "../libro-storage" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

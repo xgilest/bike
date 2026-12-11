@@ -1,0 +1,225 @@
+id = "es-pgc-2026"
+name = "Spanish General Accounting Plan (PGC)"
+version = "1.0.0"
+jurisdiction = "ES"
+default_currency = "EUR"
+
+[[accounts]]
+code = "100"
+name = "Share capital"
+kind = "equity"
+normal_side = "credit"
+
+[[accounts]]
+code = "129"
+name = "Profit or loss for the period"
+kind = "equity"
+normal_side = "credit"
+
+[[accounts]]
+code = "170"
+name = "Long-term debt with credit institutions"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "206"
+name = "Computer software"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "217"
+name = "Information processing equipment"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "281"
+name = "Accumulated depreciation of property, plant and equipment"
+kind = "asset"
+normal_side = "credit"
+
+[[accounts]]
+code = "400"
+name = "Trade payables (suppliers)"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "410"
+name = "Creditors for services rendered"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "430"
+name = "Trade receivables (customers)"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "465"
+name = "Salaries payable"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "472"
+name = "Tax authority, input VAT (IVA soportado)"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "4751"
+name = "Tax authority, withholding tax payable (IRPF)"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "476"
+name = "Social Security payables"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "477"
+name = "Tax authority, output VAT (IVA repercutido)"
+kind = "liability"
+normal_side = "credit"
+
+[[accounts]]
+code = "570"
+name = "Cash on hand, EUR"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "572"
+name = "Banks and credit institutions, demand accounts, EUR"
+kind = "asset"
+normal_side = "debit"
+
+[[accounts]]
+code = "600"
+name = "Purchases of merchandise"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "621"
+name = "Leases and royalties"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "623"
+name = "Independent professional services"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "628"
+name = "Utilities"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "629"
+name = "Other operating services"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "640"
+name = "Wages and salaries"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "642"
+name = "Employer Social Security contributions"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "681"
+name = "Depreciation of property, plant and equipment"
+kind = "expense"
+normal_side = "debit"
+
+[[accounts]]
+code = "700"
+name = "Sales of merchandise"
+kind = "revenue"
+normal_side = "credit"
+
+[[accounts]]
+code = "705"
+name = "Rendering of services"
+kind = "revenue"
+normal_side = "credit"
+
+[[rules]]
+id = "PGC-001"
+severity = "error"
+description = "Group 6 expense with input VAT requires a counterpart line in account 472"
+when = "has_account_prefix('6') && has_any_tax_code('IVA')"
+assert = "has_account_prefix('472')"
+hint = "Add a posting line to account 472 (Input VAT) for the VAT amount."
+
+[[rules]]
+id = "PGC-002"
+severity = "error"
+description = "Group 7 revenue with output VAT requires a counterpart line in account 477"
+when = "has_account_prefix('7') && has_any_tax_code('IVA')"
+assert = "has_account_prefix('477')"
+hint = "Add a posting line to account 477 (Output VAT) for the VAT amount."
+
+[[rules]]
+id = "PGC-003"
+severity = "error"
+description = "Transaction with IRPF withholding tax requires account 4751"
+when = "has_any_tax_code('IRPF')"
+assert = "has_account_prefix('4751')"
+hint = "Record the withheld tax amount in account 4751 (Withholding tax payable)."
+
+[[rules]]
+id = "PGC-004"
+severity = "error"
+description = "Cash account (570) cannot have a negative (credit) balance"
+when = "has_account_prefix('570')"
+assert = "projected_balance('570') >= 0"
+hint = "Projected balance for account 570 would be negative; record a cash inflow first or use bank account 572."
+
+[[rules]]
+id = "PGC-005"
+severity = "error"
+description = "Duplicate supporting evidence hash detected in this book (possible double-booked invoice)"
+when = "evidence_present() && !is_reversal()"
+assert = "!has_duplicate_evidence()"
+hint = "This evidence hash already exists in a sealed entry. For corrections, use `libro reverse`."
+
+[[rules]]
+id = "PGC-006"
+severity = "error"
+description = "Cannot post entries into a closed fiscal period"
+when = "true"
+assert = "!is_period_closed()"
+hint = "The fiscal period is closed. Post the entry in the earliest open period."
+
+[[rules]]
+id = "PGC-007"
+severity = "warning"
+description = "Supplier/creditor transactions above 3,005.06 EUR require counterparty tax ID (Spanish Modelo 347)"
+when = "(has_account_prefix('400') || has_account_prefix('410')) && max_account_amount('4') > 300506"
+assert = "counterparty_present()"
+hint = "Set counterparty_id (supplier NIF/CIF) for Modelo 347 compliance."
+
+[[rules]]
+id = "PGC-008"
+severity = "warning"
+description = "Group 6 expenses should reference supporting documentation (invoice/receipt)"
+when = "has_account_prefix('6') && !is_reversal()"
+assert = "evidence_present()"
+hint = "Attach the source document hash in event.evidence for audit traceability."

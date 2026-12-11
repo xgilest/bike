@@ -1,0 +1,394 @@
+use anyhow::Result;
+use chrono::NaiveDate;
+use libro_core::{BookScope, EconomicEvent, EvidenceRef, JournalEntry, Money, PostingLine, Side};
+use libro_rules::JurisdictionPack;
+use libro_storage::LibroRepo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+struct JsonRpcReq {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Serialize)]
+struct JsonRpcRes {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+/// Minimal, zero-dependency MCP JSON-RPC 2.0 server over stdio.
+pub(crate) fn serve_stdio(workspace: &Path) -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: JsonRpcReq = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = JsonRpcRes {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(json!({"code": -32700, "message": format!("Parse error: {e}")})),
+                };
+                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let Some(id) = req.id else {
+            // Notification (e.g. notifications/initialized): no response required
+            continue;
+        };
+
+        let response = match handle_method(workspace, &req.method, &req.params) {
+            Ok(val) => JsonRpcRes {
+                jsonrpc: "2.0",
+                id,
+                result: Some(val),
+                error: None,
+            },
+            Err(e) => JsonRpcRes {
+                jsonrpc: "2.0",
+                id,
+                result: None,
+                error: Some(json!({"code": -32000, "message": e.to_string()})),
+            },
+        };
+
+        writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
+fn handle_method(workspace: &Path, method: &str, params: &Value) -> Result<Value> {
+    match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "libro-book-keeping-engine",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })),
+        "tools/list" => Ok(json!({
+            "tools": [
+                {
+                    "name": "search_accounts",
+                    "description": "Search valid accounts in the active accounting standard (Chart of Accounts) to avoid hallucinating account codes.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "book": { "type": "string", "description": "Book ID (defaults to repo default book)" },
+                            "query": { "type": "string", "description": "Code prefix or text search (e.g. '472', 'IVA', '629')" }
+                        }
+                    }
+                },
+                {
+                    "name": "propose_entry",
+                    "description": "Propose a double-entry accounting record as a pending draft and validate it immediately against the statutory rule pack.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["date", "description", "lines"],
+                        "properties": {
+                            "date": { "type": "string", "description": "YYYY-MM-DD" },
+                            "description": { "type": "string" },
+                            "book": { "type": "string", "description": "Optional specific book_id; omit for Common (all books)" },
+                            "counterparty_id": { "type": "string" },
+                            "evidence_hash": { "type": "string" },
+                            "lines": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["account", "side"],
+                                    "properties": {
+                                        "account": { "type": "string" },
+                                        "side": { "type": "string", "enum": ["debit", "credit"] },
+                                        "amount": { "type": "string", "description": "Exact decimal string (e.g. '100.50')" },
+                                        "amount_minor": { "type": "integer", "description": "Amount in minor units (cents), alternative to 'amount'" },
+                                        "tax_code": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "check_pending",
+                    "description": "Validate all pending draft entries against the active Jurisdiction Packs.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "get_balance",
+                    "description": "Get the Trial Balance for a book.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "book": { "type": "string" },
+                            "period": { "type": "string", "description": "Optional YYYY-MM cutoff" }
+                        }
+                    }
+                },
+                {
+                    "name": "approve_entries",
+                    "description": "Approve and cryptographically seal all valid pending drafts into the official General Ledger.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "draft_id": { "type": "string", "description": "Optional draft ID prefix; omit to approve all valid drafts" }
+                        }
+                    }
+                }
+            ]
+        })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing tool name"))?;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tool_result = dispatch_tool(workspace, name, &args)?;
+            Ok(json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&tool_result)?
+                    }
+                ]
+            }))
+        }
+        other => anyhow::bail!("unsupported MCP method: {other}"),
+    }
+}
+
+fn dispatch_tool(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
+    let repo = LibroRepo::open(workspace)?;
+    match name {
+        "search_accounts" => {
+            let book_id = args
+                .get("book")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&repo.config.default_book);
+            let book_cfg = repo
+                .config
+                .books
+                .get(book_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown book '{book_id}'"))?;
+            let pack = JurisdictionPack::load(&book_cfg.pack_id)?;
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let matches: Vec<_> = pack.search_accounts(query);
+            Ok(json!({
+                "book": book_id,
+                "pack": pack.spec.id,
+                "accounts": matches
+            }))
+        }
+        "propose_entry" => {
+            let date_str = args
+                .get("date")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing 'date'"))?;
+            let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let book_scope = match args.get("book").and_then(|v| v.as_str()) {
+                Some(b) if !b.is_empty() => BookScope::Specific(b.to_string()),
+                _ => BookScope::Common,
+            };
+            let counterparty_id = args
+                .get("counterparty_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let mut evidence = Vec::new();
+            if let Some(h) = args.get("evidence_hash").and_then(|v| v.as_str()) {
+                evidence.push(EvidenceRef {
+                    hash: h.to_string(),
+                    uri: None,
+                    kind: Some("document".into()),
+                });
+            }
+
+            let raw_lines = args
+                .get("lines")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("missing 'lines' array"))?;
+            let mut lines = Vec::new();
+            for l in raw_lines {
+                let acct = l
+                    .get("account")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("line missing 'account'"))?;
+                let side = match l.get("side").and_then(|v| v.as_str()) {
+                    Some("debit") => Side::Debit,
+                    Some("credit") => Side::Credit,
+                    _ => anyhow::bail!("line 'side' must be 'debit' or 'credit'"),
+                };
+                let money = match (
+                    l.get("amount").and_then(Value::as_str),
+                    l.get("amount_minor").and_then(Value::as_i64),
+                ) {
+                    (Some(dec), None) => {
+                        Money::parse_decimal(dec, &repo.config.functional_currency, 2)?
+                    }
+                    (None, Some(minor)) => {
+                        Money::new(i128::from(minor), &repo.config.functional_currency, 2)
+                    }
+                    (Some(_), Some(_)) => {
+                        anyhow::bail!("line cannot set both 'amount' and 'amount_minor'")
+                    }
+                    (None, None) => {
+                        anyhow::bail!("line must specify either 'amount' or 'amount_minor'")
+                    }
+                };
+                lines.push(PostingLine {
+                    account_id: acct.to_string(),
+                    side,
+                    original_amount: money.clone(),
+                    functional_amount: money,
+                    fx_rate: None,
+                    dimensions: BTreeMap::new(),
+                    tax_code: l
+                        .get("tax_code")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                });
+            }
+
+            let event = EconomicEvent {
+                event_id: Uuid::now_v7(),
+                occurred_at: date,
+                description: description.clone(),
+                evidence,
+                counterparty_id,
+                metadata: BTreeMap::new(),
+            };
+            let entry = JournalEntry {
+                event_id: event.event_id,
+                book_scope,
+                posting_date: date,
+                fiscal_period: date.format("%Y-%m").to_string(),
+                description,
+                reverses: None,
+                lines,
+            };
+
+            let draft = repo.save_draft("mcp-agent", event, entry)?;
+            let mut reports = Vec::new();
+            for (book_id, cfg) in &repo.config.books {
+                if draft.entry.book_scope.applies_to(book_id) {
+                    let pack = JurisdictionPack::load(&cfg.pack_id)?;
+                    let rep = pack.validate_entry(
+                        &repo,
+                        book_id,
+                        &draft.event,
+                        &draft.entry,
+                        Some(&format!("draft:{}", draft.draft_id)),
+                    )?;
+                    reports.push(rep);
+                }
+            }
+            Ok(json!({
+                "draft_id": draft.draft_id,
+                "valid": reports.iter().all(|r| r.valid),
+                "validations": reports
+            }))
+        }
+        "check_pending" => {
+            let drafts = repo.list_drafts()?;
+            let mut results = Vec::new();
+            for d in drafts {
+                let mut reports = Vec::new();
+                for (book_id, cfg) in &repo.config.books {
+                    if d.entry.book_scope.applies_to(book_id) {
+                        let pack = JurisdictionPack::load(&cfg.pack_id)?;
+                        reports.push(pack.validate_entry(
+                            &repo,
+                            book_id,
+                            &d.event,
+                            &d.entry,
+                            Some(&format!("draft:{}", d.draft_id)),
+                        )?);
+                    }
+                }
+                results.push(json!({
+                    "draft_id": d.draft_id,
+                    "description": d.entry.description,
+                    "valid": reports.iter().all(|r| r.valid),
+                    "validations": reports
+                }));
+            }
+            Ok(json!({ "pending": results }))
+        }
+        "get_balance" => {
+            let book_id = args
+                .get("book")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&repo.config.default_book);
+            let period = args.get("period").and_then(|v| v.as_str());
+            let rows = repo.trial_balance(book_id, period)?;
+            Ok(json!({
+                "book": book_id,
+                "currency": repo.config.functional_currency,
+                "rows": rows
+            }))
+        }
+        "approve_entries" => {
+            let drafts = match args.get("draft_id").and_then(|v| v.as_str()) {
+                Some(prefix) => vec![repo.get_draft(prefix)?],
+                None => repo.list_drafts()?,
+            };
+            for d in &drafts {
+                for (book_id, cfg) in &repo.config.books {
+                    if d.entry.book_scope.applies_to(book_id) {
+                        let pack = JurisdictionPack::load(&cfg.pack_id)?;
+                        let rep = pack.validate_entry(
+                            &repo,
+                            book_id,
+                            &d.event,
+                            &d.entry,
+                            Some(&format!("draft:{}", d.draft_id)),
+                        )?;
+                        if !rep.valid {
+                            anyhow::bail!(
+                                "draft {} failed validation for book {}: {:?}",
+                                d.draft_id,
+                                book_id,
+                                rep.diagnostics
+                            );
+                        }
+                    }
+                }
+            }
+            let sealed_all = repo.seal_drafts(&drafts, None)?;
+            Ok(json!({ "approved": sealed_all }))
+        }
+        other => anyhow::bail!("unknown MCP tool '{other}'"),
+    }
+}
